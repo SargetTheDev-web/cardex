@@ -308,6 +308,7 @@ type ReservationQueueItem struct {
 	ReservationID       int64      `json:"reservation_id" gorm:"column:reservation_id"`
 	BookID              int        `json:"book_id" gorm:"column:book_id"`
 	BookTitle           string     `json:"book_title" gorm:"column:book_title"`
+	ISBN                *string    `json:"isbn" gorm:"column:isbn"`
 	UserID              int        `json:"user_id" gorm:"column:user_id"`
 	BorrowerName        string     `json:"borrower_name" gorm:"column:borrower_name"`
 	CopyID              *int       `json:"copy_id" gorm:"column:copy_id"`
@@ -332,6 +333,7 @@ func GetReservationQueue(db *gorm.DB) ([]ReservationQueueItem, error) {
 			r.reservation_id,
 			r.book_id,
 			b.title AS book_title,
+			b.isbn AS isbn,
 			r.user_id,
 			u.role_id AS role_id,
 			ur.role_name AS role,
