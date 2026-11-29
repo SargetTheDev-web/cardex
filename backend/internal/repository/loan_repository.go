@@ -4,6 +4,7 @@ package repository
 
 import (
 	model "backend/internal/models"
+	"encoding/json"
 	"time"
 
 	"gorm.io/gorm"
@@ -159,6 +160,11 @@ func GetRecentTransactions(
 	return transactions, nil
 }
 
+type MyLoanAuthor struct {
+	AuthorID   int    `json:"author_id"`
+	AuthorName string `json:"author_name"`
+}
+
 type MyLoan struct {
 	LoanID       int64      `json:"loan_id" gorm:"column:loan_id"`
 	BookTitle    string     `json:"book_title" gorm:"column:book_title"`
@@ -172,6 +178,9 @@ type MyLoan struct {
 	Status       string     `json:"status" gorm:"column:status"`
 	CreatedAt    time.Time  `json:"created_at" gorm:"column:created_at"`
 	ISBN         string     `json:"isbn" gorm:"column:isbn"`
+
+	AuthorsJSON []byte         `json:"-" gorm:"column:authors_json"`
+	Authors     []MyLoanAuthor `json:"authors" gorm:"-"`
 }
 
 func GetMyLoans(db *gorm.DB, userID int) ([]MyLoan, error) {
@@ -195,10 +204,26 @@ func GetMyLoans(db *gorm.DB, userID int) ([]MyLoan, error) {
 			l.return_date,
 			l.renewal_count,
 			l.status,
-			l.created_at
+			l.created_at,
+			COALESCE(author_data.authors_json, '[]'::jsonb) AS authors_json
 		`).
 		Joins("INNER JOIN book_copy AS bc ON bc.copy_id = l.copy_id").
 		Joins("INNER JOIN book AS b ON b.book_id = bc.book_id").
+		Joins(`
+			LEFT JOIN LATERAL (
+				SELECT JSONB_AGG(
+					JSONB_BUILD_OBJECT(
+						'author_id', a.author_id,
+						'author_name', a.author_name
+					)
+					ORDER BY a.author_name, a.author_id
+				) AS authors_json
+				FROM book_author AS ba
+				INNER JOIN author AS a
+					ON a.author_id = ba.author_id
+				WHERE ba.book_id = b.book_id
+			) AS author_data ON TRUE
+		`).
 		Where("l.user_id = ?", userID).
 		Order("l.created_at DESC, l.loan_id DESC").
 		Limit(100).
@@ -206,6 +231,19 @@ func GetMyLoans(db *gorm.DB, userID int) ([]MyLoan, error) {
 
 	if err != nil {
 		return nil, err
+	}
+
+	for i := range loans {
+		loans[i].Authors = make([]MyLoanAuthor, 0)
+
+		if len(loans[i].AuthorsJSON) > 0 {
+			if err := json.Unmarshal(
+				loans[i].AuthorsJSON,
+				&loans[i].Authors,
+			); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	if loans == nil {
