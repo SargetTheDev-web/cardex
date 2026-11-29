@@ -66,55 +66,39 @@ func GetPortalStatistics(
 	var statistics PortalStatistics
 
 	const query = `
-		-- Borrowing activity
-SELECT
-	CONCAT('LOAN-', l.loan_id) AS transaction_id,
-	bc.book_id,
-	bc.barcode,
-	'BORROW' AS type,
-	l.loan_date::timestamp AS transaction_date,
-	CASE
-		WHEN l.return_date IS NOT NULL THEN 'RETURNED'
-		WHEN l.status::text = 'OVERDUE'
-			OR (
-				l.status::text = 'BORROWED'
-				AND l.due_date < CURRENT_DATE
-			) THEN 'OVERDUE'
-		ELSE l.status::text
-	END AS status
-FROM loan l
-INNER JOIN book_copy bc
-	ON bc.copy_id = l.copy_id
-WHERE l.user_id = ?
+		SELECT
+			(
+				SELECT COUNT(*)
+				FROM loan
+				WHERE user_id = ?
+				  AND return_date IS NULL
+				  AND status::text IN ('BORROWED', 'OVERDUE')
+			) AS books_borrowed,
 
-UNION ALL
+			(
+				SELECT COUNT(*)
+				FROM reservation
+				WHERE user_id = ?
+				  AND status::text IN ('PENDING', 'NOTIFIED')
+				  AND (
+						expiry_date IS NULL
+						OR expiry_date > CURRENT_TIMESTAMP
+				  )
+			) AS reservations,
 
--- Return activity
-SELECT
-	CONCAT('RETURN-', l.loan_id) AS transaction_id,
-	bc.book_id,
-	bc.barcode,
-	'RETURN' AS type,
-	l.return_date::timestamp AS transaction_date,
-	'RETURNED' AS status
-FROM loan l
-INNER JOIN book_copy bc
-	ON bc.copy_id = l.copy_id
-WHERE l.user_id = ?
-  AND l.return_date IS NOT NULL
-
-UNION ALL
-
--- Reservation creation activity
-SELECT
-	CONCAT('RESERVATION-', r.reservation_id) AS transaction_id,
-	r.book_id,
-	NULL::text AS barcode,
-	'RESERVATION' AS type,
-	r.reservation_date AS transaction_date,
-	r.status::text AS status
-FROM reservation r
-WHERE r.user_id = ?
+			(
+				SELECT COUNT(*)
+				FROM loan
+				WHERE user_id = ?
+				  AND return_date IS NULL
+				  AND (
+						status::text = 'OVERDUE'
+						OR (
+							status::text = 'BORROWED'
+							AND due_date < CURRENT_DATE
+						)
+				  )
+			) AS overdue
 	`
 
 	err := db.Raw(
@@ -145,58 +129,61 @@ func GetPortalRecentTransactions(
 	}
 
 	const query = `
-		SELECT *
-		FROM (
-			-- Borrowing activity
-			SELECT
-				CONCAT('LOAN-', l.loan_id) AS transaction_id,
-				bc.book_id,
-				'BORROW' AS type,
-				l.loan_date::timestamp AS transaction_date,
-				CASE
-					WHEN l.return_date IS NOT NULL THEN 'RETURNED'
-					WHEN l.status::text = 'OVERDUE'
-						OR (
-							l.status::text = 'BORROWED'
-							AND l.due_date < CURRENT_DATE
-						) THEN 'OVERDUE'
-					ELSE l.status::text
-				END AS status
-			FROM loan l
-			INNER JOIN book_copy bc
-				ON bc.copy_id = l.copy_id
-			WHERE l.user_id = ?
+	SELECT *
+	FROM (
+		-- Borrowing activity
+		SELECT
+			CONCAT('LOAN-', l.loan_id) AS transaction_id,
+			bc.book_id,
+			bc.barcode,
+			'BORROW' AS type,
+			l.loan_date::timestamp AS transaction_date,
+			CASE
+				WHEN l.return_date IS NOT NULL THEN 'RETURNED'
+				WHEN l.status::text = 'OVERDUE'
+					OR (
+						l.status::text = 'BORROWED'
+						AND l.due_date < CURRENT_DATE
+					) THEN 'OVERDUE'
+				ELSE l.status::text
+			END AS status
+		FROM loan l
+		INNER JOIN book_copy bc
+			ON bc.copy_id = l.copy_id
+		WHERE l.user_id = ?
 
-			UNION ALL
+		UNION ALL
 
-			-- Return activity
-			SELECT
-				CONCAT('RETURN-', l.loan_id) AS transaction_id,
-				bc.book_id,
-				'RETURN' AS type,
-				l.return_date::timestamp AS transaction_date,
-				'RETURNED' AS status
-			FROM loan l
-			INNER JOIN book_copy bc
-				ON bc.copy_id = l.copy_id
-			WHERE l.user_id = ?
-			  AND l.return_date IS NOT NULL
+		-- Return activity
+		SELECT
+			CONCAT('RETURN-', l.loan_id) AS transaction_id,
+			bc.book_id,
+			bc.barcode,
+			'RETURN' AS type,
+			l.return_date::timestamp AS transaction_date,
+			'RETURNED' AS status
+		FROM loan l
+		INNER JOIN book_copy bc
+			ON bc.copy_id = l.copy_id
+		WHERE l.user_id = ?
+		  AND l.return_date IS NOT NULL
 
-			UNION ALL
+		UNION ALL
 
-			-- Reservation creation activity
-			SELECT
-				CONCAT('RESERVATION-', r.reservation_id) AS transaction_id,
-				r.book_id,
-				'RESERVATION' AS type,
-				r.reservation_date AS transaction_date,
-				r.status::text AS status
-			FROM reservation r
-			WHERE r.user_id = ?
-		) AS activity
-		ORDER BY transaction_date DESC, transaction_id DESC
-		LIMIT ?
-	`
+		-- Reservation creation activity
+		SELECT
+			CONCAT('RESERVATION-', r.reservation_id) AS transaction_id,
+			r.book_id,
+			NULL::text AS barcode,
+			'RESERVATION' AS type,
+			r.reservation_date AS transaction_date,
+			r.status::text AS status
+		FROM reservation r
+		WHERE r.user_id = ?
+	) AS activity
+	ORDER BY transaction_date DESC, transaction_id DESC
+	LIMIT ?
+`
 
 	err := db.Raw(
 		query,
