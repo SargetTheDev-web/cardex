@@ -37,6 +37,8 @@ func GetAllBooks(db *gorm.DB) ([]model.Book, error) {
 }
 
 // GetBookByID retrieves one book and its author IDs.
+// GetBookByID retrieves one book, its author IDs,
+// and its physical copy availability summary.
 func GetBookByID(db *gorm.DB, bookID int) (model.Book, error) {
 	var book model.Book
 
@@ -49,6 +51,28 @@ func GetBookByID(db *gorm.DB, bookID int) (model.Book, error) {
 	if err != nil {
 		return model.Book{}, err
 	}
+
+	var availability struct {
+		AvailableBooks int64 `gorm:"column:available_books"`
+		TotalBooks     int64 `gorm:"column:total_books"`
+	}
+
+	err = db.Raw(`
+		SELECT
+			COUNT(*) FILTER (
+				WHERE copy_status::text = 'AVAILABLE'
+			) AS available_books,
+			COUNT(*) AS total_books
+		FROM book_copy
+		WHERE book_id = ?
+	`, bookID).Scan(&availability).Error
+
+	if err != nil {
+		return model.Book{}, err
+	}
+
+	book.AvailableBooks = availability.AvailableBooks
+	book.TotalBooks = availability.TotalBooks
 
 	return book, nil
 }
