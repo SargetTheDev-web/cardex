@@ -48,3 +48,21 @@ func (s *PortalService) GetDashboard(
 		RecentTransactions: transactions,
 	}, nil
 }
+
+func (s *PortalService) GetMostPopularTitles(
+	limit int,
+) ([]repository.PopularTitle, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+
+	// Prevent excessive result requests.
+	if limit > 100 {
+		limit = 100
+	}
+
+	return repository.GetMostPopularTitles(
+		s.db,
+		limit,
+	)
+}

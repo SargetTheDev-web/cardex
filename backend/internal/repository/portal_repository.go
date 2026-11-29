@@ -379,3 +379,81 @@ func GetPortalBooksByIDs(
 
 	return books, nil
 }
+
+type PopularTitle struct {
+	BookID           int     `json:"book_id" gorm:"column:book_id"`
+	ISBN             *string `json:"isbn" gorm:"column:isbn"`
+	Title            string  `json:"title" gorm:"column:title"`
+	BorrowCount      int64   `json:"borrow_count" gorm:"column:borrow_count"`
+	ReservationCount int64   `json:"reservation_count" gorm:"column:reservation_count"`
+	PopularityScore  int64   `json:"popularity_score" gorm:"column:popularity_score"`
+}
+
+// GetMostPopularTitles retrieves the most popular titles
+// based on historical borrowings and non-cancelled reservations.
+func GetMostPopularTitles(
+	db *gorm.DB,
+	limit int,
+) ([]PopularTitle, error) {
+	titles := make([]PopularTitle, 0)
+
+	if limit <= 0 {
+		limit = 10
+	}
+
+	const query = `
+		SELECT
+			b.book_id,
+			b.isbn,
+			b.title,
+			COALESCE(borrow_data.borrow_count, 0) AS borrow_count,
+			COALESCE(reservation_data.reservation_count, 0) AS reservation_count,
+			(
+				COALESCE(borrow_data.borrow_count, 0)
+				+ COALESCE(reservation_data.reservation_count, 0)
+			) AS popularity_score
+
+		FROM book b
+
+		LEFT JOIN (
+			SELECT
+				bc.book_id,
+				COUNT(*) AS borrow_count
+			FROM loan l
+			INNER JOIN book_copy bc
+				ON bc.copy_id = l.copy_id
+			GROUP BY bc.book_id
+		) borrow_data
+			ON borrow_data.book_id = b.book_id
+
+		LEFT JOIN (
+			SELECT
+				r.book_id,
+				COUNT(*) AS reservation_count
+			FROM reservation r
+			WHERE r.status::text <> 'CANCELLED'
+			GROUP BY r.book_id
+		) reservation_data
+			ON reservation_data.book_id = b.book_id
+
+		WHERE
+			COALESCE(borrow_data.borrow_count, 0) > 0
+			OR COALESCE(reservation_data.reservation_count, 0) > 0
+
+		ORDER BY
+			popularity_score DESC,
+			borrow_data.borrow_count DESC,
+			reservation_data.reservation_count DESC,
+			b.title ASC,
+			b.book_id ASC
+
+		LIMIT ?
+	`
+
+	err := db.Raw(query, limit).Scan(&titles).Error
+	if err != nil {
+		return nil, err
+	}
+
+	return titles, nil
+}

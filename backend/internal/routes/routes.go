@@ -184,6 +184,11 @@ func SetupRoutes(router *gin.Engine, db *gorm.DB) {
 		handler.GetPortalHandler(db),
 	)
 
+	protected.GET(
+		"/most-popular-title",
+		handler.GetMostPopularTitlesHandler(db),
+	)
+
 	// Librarian
 	librarian := protected.Group("/")
 	// librarian.Use(middleware.RequireLibrarianOrAdmin(db))
