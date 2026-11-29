@@ -425,42 +425,15 @@ type FulfillReservationInput struct {
 	BorrowNotes string `json:"borrow_notes"`
 }
 
-func GetMyReservations(db *gorm.DB, userID int) ([]model.Reservation, error) {
-	if userID <= 0 {
+func GetMyReservations(
+	db *gorm.DB,
+	userID int,
+) ([]repository.MyReservationItem, error) {
+	if db == nil || userID <= 0 {
 		return nil, ErrInvalidReservationRequest
 	}
 
-	var reservations []model.Reservation
-
-	err := db.
-		Table("reservation AS r").
-		Select(`
-			r.*,
-			b.title AS book_title,
-			bc.copy_status AS copy_status
-		`).
-		Joins(`
-			LEFT JOIN book AS b
-				ON b.book_id = r.book_id
-		`).
-		Joins(`
-			LEFT JOIN book_copy AS bc
-				ON bc.copy_id = r.copy_id
-		`).
-		Where("r.user_id = ?", userID).
-		Order("r.created_at DESC, r.reservation_id DESC").
-		Limit(25).
-		Scan(&reservations).Error
-
-	if err != nil {
-		return nil, err
-	}
-
-	if reservations == nil {
-		reservations = []model.Reservation{}
-	}
-
-	return reservations, nil
+	return repository.GetMyReservations(db, userID)
 }
 
 func GetReservationQueue(db *gorm.DB) ([]repository.ReservationQueueItem, error) {

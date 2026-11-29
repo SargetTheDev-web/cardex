@@ -19,38 +19,84 @@ func CreateReservation(
 	return tx.Create(reservation).Error
 }
 
+type MyReservationItem struct {
+	model.Reservation `gorm:"embedded"`
+
+	BookTitle            string     `json:"book_title" gorm:"column:book_title"`
+	CopyStatus           *string    `json:"copy_status" gorm:"column:copy_status"`
+	AvailableBooks       int64      `json:"available_books" gorm:"column:available_books"`
+	TotalBooks           int64      `json:"total_books" gorm:"column:total_books"`
+	SoonestAvailableDate *time.Time `json:"soonest_available_date" gorm:"column:soonest_available_date"`
+}
+
 func GetMyReservations(
 	db *gorm.DB,
 	userID int,
-) ([]model.Reservation, error) {
-	var reservations []model.Reservation
+) ([]MyReservationItem, error) {
+	var reservations []MyReservationItem
 
-	err := db.
-		Table("reservation AS r").
-		Select(`
+	err := db.Raw(`
+		SELECT
 			r.*,
 			b.title AS book_title,
-			bc.status AS copy_status
-		`).
-		Joins(`
-			LEFT JOIN book AS b
-				ON b.book_id = r.book_id
-		`).
-		Joins(`
-			LEFT JOIN book_copy AS bc
-				ON bc.copy_id = r.copy_id
-		`).
-		Where("r.user_id = ?", userID).
-		Order("r.created_at DESC, r.reservation_id DESC").
-		Limit(25).
-		Scan(&reservations).Error
+			bc.copy_status AS copy_status,
+
+			(
+				SELECT COUNT(*)
+				FROM book_copy AS available_bc
+				WHERE available_bc.book_id = r.book_id
+				  AND available_bc.copy_status = 'AVAILABLE'
+			) AS available_books,
+
+			(
+				SELECT COUNT(*)
+				FROM book_copy AS total_bc
+				WHERE total_bc.book_id = r.book_id
+			) AS total_books,
+
+			CASE
+				WHEN r.status <> 'PENDING' THEN NULL
+
+				WHEN EXISTS (
+					SELECT 1
+					FROM book_copy AS available_bc
+					WHERE available_bc.book_id = r.book_id
+					  AND available_bc.copy_status = 'AVAILABLE'
+				) THEN CURRENT_DATE
+
+				ELSE (
+					SELECT MIN(l.due_date::date)
+					FROM loan AS l
+					INNER JOIN book_copy AS loan_bc
+						ON loan_bc.copy_id = l.copy_id
+					WHERE loan_bc.book_id = r.book_id
+					  AND l.status IN ('BORROWED', 'OVERDUE')
+					  AND l.return_date IS NULL
+					  AND l.due_date >= CURRENT_DATE
+				)
+			END AS soonest_available_date
+
+		FROM reservation AS r
+
+		LEFT JOIN book AS b
+			ON b.book_id = r.book_id
+
+		LEFT JOIN book_copy AS bc
+			ON bc.copy_id = r.copy_id
+
+		WHERE r.user_id = ?
+
+		ORDER BY r.created_at DESC, r.reservation_id DESC
+
+		LIMIT 25
+	`, userID).Scan(&reservations).Error
 
 	if err != nil {
 		return nil, err
 	}
 
 	if reservations == nil {
-		reservations = []model.Reservation{}
+		reservations = []MyReservationItem{}
 	}
 
 	return reservations, nil
