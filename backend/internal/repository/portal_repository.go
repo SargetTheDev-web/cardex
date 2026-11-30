@@ -3,6 +3,7 @@
 package repository
 
 import (
+	"encoding/json"
 	"time"
 
 	"gorm.io/gorm"
@@ -381,12 +382,15 @@ func GetPortalBooksByIDs(
 }
 
 type PopularTitle struct {
-	BookID           int     `json:"book_id" gorm:"column:book_id"`
-	ISBN             *string `json:"isbn" gorm:"column:isbn"`
-	Title            string  `json:"title" gorm:"column:title"`
-	BorrowCount      int64   `json:"borrow_count" gorm:"column:borrow_count"`
-	ReservationCount int64   `json:"reservation_count" gorm:"column:reservation_count"`
-	PopularityScore  int64   `json:"popularity_score" gorm:"column:popularity_score"`
+	BookID           int      `json:"book_id" gorm:"column:book_id"`
+	ISBN             *string  `json:"isbn" gorm:"column:isbn"`
+	Title            string   `json:"title" gorm:"column:title"`
+	CategoryName     *string  `json:"category_name" gorm:"column:category_name"`
+	AuthorNames      []string `json:"author_names" gorm:"-"`
+	AuthorsJSON      []byte   `json:"-" gorm:"column:authors_json"`
+	BorrowCount      int64    `json:"borrow_count" gorm:"column:borrow_count"`
+	ReservationCount int64    `json:"reservation_count" gorm:"column:reservation_count"`
+	PopularityScore  int64    `json:"popularity_score" gorm:"column:popularity_score"`
 }
 
 // GetMostPopularTitles retrieves the most popular titles
@@ -401,19 +405,35 @@ func GetMostPopularTitles(
 		limit = 10
 	}
 
+	if limit > 100 {
+		limit = 100
+	}
+
 	const query = `
 		SELECT
 			b.book_id,
 			b.isbn,
 			b.title,
-			COALESCE(borrow_data.borrow_count, 0) AS borrow_count,
-			COALESCE(reservation_data.reservation_count, 0) AS reservation_count,
+			c.category_name,
+
+			COALESCE(author_data.authors_json, '[]'::jsonb)
+				AS authors_json,
+
+			COALESCE(borrow_data.borrow_count, 0)
+				AS borrow_count,
+
+			COALESCE(reservation_data.reservation_count, 0)
+				AS reservation_count,
+
 			(
 				COALESCE(borrow_data.borrow_count, 0)
 				+ COALESCE(reservation_data.reservation_count, 0)
 			) AS popularity_score
 
 		FROM book b
+
+		LEFT JOIN category c
+			ON c.category_id = b.category_id
 
 		LEFT JOIN (
 			SELECT
@@ -436,6 +456,19 @@ func GetMostPopularTitles(
 		) reservation_data
 			ON reservation_data.book_id = b.book_id
 
+		LEFT JOIN (
+			SELECT
+				ba.book_id,
+				JSONB_AGG(
+					a.author_name ORDER BY a.author_name
+				) AS authors_json
+			FROM book_author ba
+			INNER JOIN author a
+				ON a.author_id = ba.author_id
+			GROUP BY ba.book_id
+		) author_data
+			ON author_data.book_id = b.book_id
+
 		WHERE
 			COALESCE(borrow_data.borrow_count, 0) > 0
 			OR COALESCE(reservation_data.reservation_count, 0) > 0
@@ -453,6 +486,21 @@ func GetMostPopularTitles(
 	err := db.Raw(query, limit).Scan(&titles).Error
 	if err != nil {
 		return nil, err
+	}
+
+	// Deserialize author names.
+	for i := range titles {
+		if len(titles[i].AuthorsJSON) == 0 {
+			titles[i].AuthorNames = make([]string, 0)
+			continue
+		}
+
+		if err := json.Unmarshal(
+			titles[i].AuthorsJSON,
+			&titles[i].AuthorNames,
+		); err != nil {
+			return nil, err
+		}
 	}
 
 	return titles, nil
