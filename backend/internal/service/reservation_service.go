@@ -88,6 +88,23 @@ func CreateReservation(
 			return ErrBorrowerNotEligible
 		}
 
+		// Lock the book row to serialize queue modifications
+		// for the same book across different users.
+		var lockedBookID int
+
+		if err := tx.Raw(`
+			SELECT book_id
+			FROM book
+			WHERE book_id = ?
+			FOR UPDATE
+		`, input.BookID).Scan(&lockedBookID).Error; err != nil {
+			return err
+		}
+
+		if lockedBookID == 0 {
+			return ErrInvalidReservationRequest
+		}
+
 		account, err := repository.GetBorrowerAccount(tx, userID)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -108,20 +125,22 @@ func CreateReservation(
 			return ErrBorrowerNotEligible
 		}
 
+		// Prevent reservation when the borrower already has
+		// an active loan for the same book.
 		var hasActiveLoan bool
 
 		if err := tx.Raw(`
-    SELECT EXISTS (
-        SELECT 1
-        FROM loan AS l
-        INNER JOIN book_copy AS bc
-            ON bc.copy_id = l.copy_id
-        WHERE l.user_id = ?
-          AND bc.book_id = ?
-          AND l.status IN ('BORROWED', 'OVERDUE')
-          AND l.return_date IS NULL
-    )
-`, userID, input.BookID).Scan(&hasActiveLoan).Error; err != nil {
+			SELECT EXISTS (
+				SELECT 1
+				FROM loan AS l
+				INNER JOIN book_copy AS bc
+					ON bc.copy_id = l.copy_id
+				WHERE l.user_id = ?
+				  AND bc.book_id = ?
+				  AND l.status IN ('BORROWED', 'OVERDUE')
+				  AND l.return_date IS NULL
+			)
+		`, userID, input.BookID).Scan(&hasActiveLoan).Error; err != nil {
 			return fmt.Errorf("check existing active loan: %w", err)
 		}
 
@@ -188,6 +207,8 @@ func CreateReservation(
 			return ErrInvalidReservationRequest
 		}
 
+		// Validate the preferred pickup date against the
+		// database's current date.
 		var today time.Time
 
 		if err := tx.Raw(`SELECT CURRENT_DATE`).
@@ -199,6 +220,9 @@ func CreateReservation(
 			return ErrInvalidReservationRequest
 		}
 
+		// Generate the next queue position.
+		// The book row is already locked, so concurrent
+		// reservation creation for this book is serialized.
 		var queuePosition int
 
 		if err := tx.Raw(`
@@ -266,6 +290,7 @@ func CreateReservation(
 			}
 		}
 
+		// Record the reservation creation in the audit log.
 		if err := writeCirculationAudit(
 			tx,
 			userID,
@@ -290,6 +315,7 @@ func CreateReservation(
 		return nil, err
 	}
 
+	// Retrieve the created reservation details after commit.
 	details, err := repository.GetCreatedReservationDetails(
 		db,
 		result.ReservationID,
