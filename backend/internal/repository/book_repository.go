@@ -17,8 +17,13 @@ func CreateBook(db *gorm.DB, book *model.Book) error {
 	return db.Create(book).Error
 }
 
-// GetAllBooks retrieves books ordered by ID.
+// GetAllBooks retrieves all books and their author IDs.
+// Authors are retrieved in a single batch query.
 func GetAllBooks(db *gorm.DB) ([]model.Book, error) {
+	if db == nil {
+		return nil, gorm.ErrInvalidData
+	}
+
 	var books []model.Book
 
 	err := db.Order("book_id ASC").Find(&books).Error
@@ -26,12 +31,50 @@ func GetAllBooks(db *gorm.DB) ([]model.Book, error) {
 		return nil, err
 	}
 
+	if len(books) == 0 {
+		return []model.Book{}, nil
+	}
+
+	type bookAuthorRow struct {
+		BookID   int `gorm:"column:book_id"`
+		AuthorID int `gorm:"column:author_id"`
+	}
+
+	var authorRows []bookAuthorRow
+
+	err = db.Table("book_author").
+		Select("book_id, author_id").
+		Where("book_id IN ?", func() []int {
+			bookIDs := make([]int, 0, len(books))
+
+			for _, book := range books {
+				bookIDs = append(bookIDs, book.BookID)
+			}
+
+			return bookIDs
+		}()).
+		Order("book_id ASC, author_id ASC").
+		Scan(&authorRows).Error
+
+	if err != nil {
+		return nil, err
+	}
+
+	authorMap := make(map[int][]int, len(books))
+
+	for _, row := range authorRows {
+		authorMap[row.BookID] = append(
+			authorMap[row.BookID],
+			row.AuthorID,
+		)
+	}
+
 	for i := range books {
-		authorIDs, err := GetBookAuthorIDs(db, books[i].BookID)
-		if err != nil {
-			return nil, err
+		books[i].AuthorIDs = authorMap[books[i].BookID]
+
+		if books[i].AuthorIDs == nil {
+			books[i].AuthorIDs = []int{}
 		}
-		books[i].AuthorIDs = authorIDs
 	}
 
 	return books, nil
