@@ -213,10 +213,6 @@ func GetAllBooks(db *gorm.DB) ([]model.Book, error) {
 		// Author IDs.
 		book.AuthorIDs = authorIDsMap[book.BookID]
 
-		if book.AuthorIDs == nil {
-			book.AuthorIDs = []int{}
-		}
-
 		// Copy availability.
 		if summary, exists := copyMap[book.BookID]; exists {
 			book.AvailableBooks = summary.AvailableBooks
