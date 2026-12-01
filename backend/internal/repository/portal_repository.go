@@ -386,6 +386,8 @@ type PopularTitle struct {
 	ISBN             *string  `json:"isbn" gorm:"column:isbn"`
 	Title            string   `json:"title" gorm:"column:title"`
 	CategoryName     *string  `json:"category_name" gorm:"column:category_name"`
+	PublisherName    *string  `json:"publisher_name" gorm:"column:publisher_name"`
+	PublicationYear  *int     `json:"publication_year" gorm:"column:publication_year"`
 	AuthorNames      []string `json:"author_names" gorm:"-"`
 	AuthorsJSON      []byte   `json:"-" gorm:"column:authors_json"`
 	BorrowCount      int64    `json:"borrow_count" gorm:"column:borrow_count"`
@@ -414,7 +416,9 @@ func GetMostPopularTitles(
 			b.book_id,
 			b.isbn,
 			b.title,
+			b.publication_year,
 			c.category_name,
+			p.publisher_name,
 
 			COALESCE(author_data.authors_json, '[]'::jsonb)
 				AS authors_json,
@@ -434,6 +438,9 @@ func GetMostPopularTitles(
 
 		LEFT JOIN category c
 			ON c.category_id = b.category_id
+
+		LEFT JOIN publisher p
+			ON p.publisher_id = b.publisher_id
 
 		LEFT JOIN (
 			SELECT
@@ -475,8 +482,8 @@ func GetMostPopularTitles(
 
 		ORDER BY
 			popularity_score DESC,
-			borrow_data.borrow_count DESC,
-			reservation_data.reservation_count DESC,
+			COALESCE(borrow_data.borrow_count, 0) DESC,
+			COALESCE(reservation_data.reservation_count, 0) DESC,
 			b.title ASC,
 			b.book_id ASC
 
