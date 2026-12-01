@@ -17,8 +17,8 @@ func CreateBook(db *gorm.DB, book *model.Book) error {
 	return db.Create(book).Error
 }
 
-// GetAllBooks retrieves all books and their author IDs.
-// Authors are retrieved in a single batch query.
+// GetAllBooks retrieves books with their categories, publishers,
+// authors, author IDs, and physical copy availability summaries.
 func GetAllBooks(db *gorm.DB) ([]model.Book, error) {
 	if db == nil {
 		return nil, gorm.ErrInvalidData
@@ -26,8 +26,8 @@ func GetAllBooks(db *gorm.DB) ([]model.Book, error) {
 
 	var books []model.Book
 
-	err := db.Order("book_id ASC").Find(&books).Error
-	if err != nil {
+	// Query 1: Retrieve all books.
+	if err := db.Order("book_id ASC").Find(&books).Error; err != nil {
 		return nil, err
 	}
 
@@ -35,45 +35,195 @@ func GetAllBooks(db *gorm.DB) ([]model.Book, error) {
 		return []model.Book{}, nil
 	}
 
+	// Collect book IDs.
+	bookIDs := make([]int, 0, len(books))
+
+	for _, book := range books {
+		bookIDs = append(bookIDs, book.BookID)
+	}
+
+	// --------------------------------------------------
+	// Query 2: Retrieve categories.
+	// --------------------------------------------------
+
+	var categories []model.Category
+
+	if err := db.Where(
+		"category_id IN ?",
+		func() []int {
+			ids := make([]int, 0, len(books))
+
+			for _, book := range books {
+				if book.CategoryID != nil {
+					ids = append(ids, *book.CategoryID)
+				}
+			}
+
+			return ids
+		}(),
+	).Find(&categories).Error; err != nil {
+		return nil, err
+	}
+
+	categoryMap := make(map[int]model.Category, len(categories))
+
+	for _, category := range categories {
+		categoryMap[category.CategoryID] = category
+	}
+
+	// --------------------------------------------------
+	// Query 3: Retrieve publishers.
+	// --------------------------------------------------
+
+	var publishers []model.Publisher
+
+	if err := db.Where(
+		"publisher_id IN ?",
+		func() []int {
+			ids := make([]int, 0, len(books))
+
+			for _, book := range books {
+				if book.PublisherID != nil {
+					ids = append(ids, *book.PublisherID)
+				}
+			}
+
+			return ids
+		}(),
+	).Find(&publishers).Error; err != nil {
+		return nil, err
+	}
+
+	publisherMap := make(map[int]model.Publisher, len(publishers))
+
+	for _, publisher := range publishers {
+		publisherMap[publisher.PublisherID] = publisher
+	}
+
+	// --------------------------------------------------
+	// Query 4: Retrieve authors and book relationships.
+	// --------------------------------------------------
+
 	type bookAuthorRow struct {
-		BookID   int `gorm:"column:book_id"`
-		AuthorID int `gorm:"column:author_id"`
+		BookID     int    `gorm:"column:book_id"`
+		AuthorID   int    `gorm:"column:author_id"`
+		AuthorName string `gorm:"column:author_name"`
+		Biography  string `gorm:"column:biography"`
 	}
 
 	var authorRows []bookAuthorRow
 
-	err = db.Table("book_author").
-		Select("book_id, author_id").
-		Where("book_id IN ?", func() []int {
-			bookIDs := make([]int, 0, len(books))
-
-			for _, book := range books {
-				bookIDs = append(bookIDs, book.BookID)
-			}
-
-			return bookIDs
-		}()).
-		Order("book_id ASC, author_id ASC").
+	err := db.Table("book_author AS ba").
+		Select(`
+			ba.book_id,
+			a.author_id,
+			a.author_name,
+			a.biography
+		`).
+		Joins("INNER JOIN author AS a ON a.author_id = ba.author_id").
+		Where("ba.book_id IN ?", bookIDs).
+		Order("ba.book_id ASC, a.author_id ASC").
 		Scan(&authorRows).Error
 
 	if err != nil {
 		return nil, err
 	}
 
-	authorMap := make(map[int][]int, len(books))
+	authorsMap := make(map[int][]model.Author, len(books))
+	authorIDsMap := make(map[int][]int, len(books))
 
 	for _, row := range authorRows {
-		authorMap[row.BookID] = append(
-			authorMap[row.BookID],
+		authorsMap[row.BookID] = append(
+			authorsMap[row.BookID],
+			model.Author{
+				AuthorID:   row.AuthorID,
+				AuthorName: row.AuthorName,
+				Biography:  row.Biography,
+			},
+		)
+
+		authorIDsMap[row.BookID] = append(
+			authorIDsMap[row.BookID],
 			row.AuthorID,
 		)
 	}
 
-	for i := range books {
-		books[i].AuthorIDs = authorMap[books[i].BookID]
+	// --------------------------------------------------
+	// Query 5: Retrieve physical copy summaries.
+	// --------------------------------------------------
 
-		if books[i].AuthorIDs == nil {
-			books[i].AuthorIDs = []int{}
+	type bookCopySummary struct {
+		BookID         int   `gorm:"column:book_id"`
+		AvailableBooks int64 `gorm:"column:available_books"`
+		TotalBooks     int64 `gorm:"column:total_books"`
+	}
+
+	var copySummaries []bookCopySummary
+
+	err = db.Table("book_copy").
+		Select(`
+			book_id,
+			COUNT(*) FILTER (
+				WHERE copy_status::text = 'AVAILABLE'
+			) AS available_books,
+			COUNT(*) AS total_books
+		`).
+		Where("book_id IN ?", bookIDs).
+		Group("book_id").
+		Scan(&copySummaries).Error
+
+	if err != nil {
+		return nil, err
+	}
+
+	copyMap := make(map[int]bookCopySummary, len(copySummaries))
+
+	for _, summary := range copySummaries {
+		copyMap[summary.BookID] = summary
+	}
+
+	// --------------------------------------------------
+	// Populate book records.
+	// --------------------------------------------------
+
+	for i := range books {
+		book := &books[i]
+
+		// Category.
+		if book.CategoryID != nil {
+			if category, exists := categoryMap[*book.CategoryID]; exists {
+				book.Category = &category
+			}
+		}
+
+		// Publisher.
+		if book.PublisherID != nil {
+			if publisher, exists := publisherMap[*book.PublisherID]; exists {
+				book.Publisher = &publisher
+			}
+		}
+
+		// Authors.
+		book.Authors = authorsMap[book.BookID]
+
+		if book.Authors == nil {
+			book.Authors = []model.Author{}
+		}
+
+		// Author IDs.
+		book.AuthorIDs = authorIDsMap[book.BookID]
+
+		if book.AuthorIDs == nil {
+			book.AuthorIDs = []int{}
+		}
+
+		// Copy availability.
+		if summary, exists := copyMap[book.BookID]; exists {
+			book.AvailableBooks = summary.AvailableBooks
+			book.TotalBooks = summary.TotalBooks
+		} else {
+			book.AvailableBooks = 0
+			book.TotalBooks = 0
 		}
 	}
 
