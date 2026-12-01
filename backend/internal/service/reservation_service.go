@@ -536,31 +536,74 @@ func CancelMyReservation(
 	ip string,
 	userAgent string,
 ) error {
-	if reservationID <= 0 || userID <= 0 {
+	if db == nil || reservationID <= 0 || userID <= 0 {
 		return ErrInvalidReservationRequest
 	}
 
 	return db.Transaction(func(tx *gorm.DB) error {
-		reservation, err := repository.LockReservationByID(tx, reservationID)
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrReservationNotFound
-		}
+		bookID, err := repository.GetReservationBookID(
+			tx,
+			reservationID,
+		)
 		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrReservationNotFound
+			}
 			return err
 		}
-		if reservation.UserID != userID {
+
+		if err := repository.LockBookForQueue(
+			tx,
+			bookID,
+		); err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrReservationNotFound
+			}
+			return err
+		}
+
+		reservation, err := repository.LockReservationByID(
+			tx,
+			reservationID,
+		)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrReservationNotFound
+			}
+			return err
+		}
+
+		if reservation.BookID != bookID ||
+			reservation.UserID != userID {
 			return ErrReservationNotFound
 		}
-		if reservation.Status != "PENDING" && reservation.Status != "NOTIFIED" {
+
+		if reservation.Status != "PENDING" &&
+			reservation.Status != "NOTIFIED" {
 			return ErrReservationNotActive
 		}
 
 		if reservation.CopyID != nil {
-			if err := repository.MarkCopyAvailable(tx, *reservation.CopyID); err != nil {
+			if err := repository.MarkCopyAvailable(
+				tx,
+				*reservation.CopyID,
+			); err != nil {
 				return err
 			}
 		}
-		if err := repository.CancelReservation(tx, reservationID); err != nil {
+
+		if err := repository.CancelReservation(
+			tx,
+			reservationID,
+		); err != nil {
+			return err
+		}
+
+		// Recalculate the pending queue.
+		if err := repository.RecalculateQueuePositions(
+			tx,
+			bookID,
+		); err != nil {
 			return err
 		}
 
@@ -568,7 +611,10 @@ func CancelMyReservation(
 			tx,
 			userID,
 			"UPDATE",
-			fmt.Sprintf("Cancelled reservation ID %d", reservationID),
+			fmt.Sprintf(
+				"Cancelled reservation ID %d",
+				reservationID,
+			),
 			ip,
 			userAgent,
 		)
@@ -585,7 +631,8 @@ func RejectReservation(
 ) error {
 	rejectionReason = strings.TrimSpace(rejectionReason)
 
-	if reservationID <= 0 ||
+	if db == nil ||
+		reservationID <= 0 ||
 		staffID <= 0 ||
 		rejectionReason == "" ||
 		len([]rune(rejectionReason)) > 500 {
@@ -593,18 +640,58 @@ func RejectReservation(
 	}
 
 	return db.Transaction(func(tx *gorm.DB) error {
-		reservation, err := repository.LockReservationByID(tx, reservationID)
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ErrReservationNotFound
-		}
+		bookID, err := repository.GetReservationBookID(
+			tx,
+			reservationID,
+		)
 		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrReservationNotFound
+			}
 			return err
 		}
+
+		if err := repository.LockBookForQueue(
+			tx,
+			bookID,
+		); err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrReservationNotFound
+			}
+			return err
+		}
+
+		reservation, err := repository.LockReservationByID(
+			tx,
+			reservationID,
+		)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrReservationNotFound
+			}
+			return err
+		}
+
+		if reservation.BookID != bookID {
+			return ErrReservationNotFound
+		}
+
 		if reservation.Status != "PENDING" {
 			return ErrReservationNotActive
 		}
 
-		if err := repository.CancelReservation(tx, reservationID); err != nil {
+		if err := repository.CancelReservation(
+			tx,
+			reservationID,
+		); err != nil {
+			return err
+		}
+
+		// Recalculate the pending queue after rejection.
+		if err := repository.RecalculateQueuePositions(
+			tx,
+			bookID,
+		); err != nil {
 			return err
 		}
 

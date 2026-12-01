@@ -175,8 +175,6 @@ func MarkCopyAvailable(
 	return nil
 }
 
-// ApproveReservation assigns the copy and starts the 3-day pickup window.
-// Call inside the same transaction that marks the copy RESERVED.
 func ApproveReservation(
 	tx *gorm.DB,
 	reservationID int64,
@@ -186,7 +184,8 @@ func ApproveReservation(
 		UPDATE reservation
 		SET status = 'NOTIFIED',
 		    copy_id = ?,
-		    expiry_date = CURRENT_TIMESTAMP + INTERVAL '3 days'
+		    expiry_date = CURRENT_TIMESTAMP + INTERVAL '3 days',
+		    queue_position = NULL
 		WHERE reservation_id = ?
 		  AND status = 'PENDING'
 	`, copyID, reservationID)
@@ -194,6 +193,7 @@ func ApproveReservation(
 	if result.Error != nil {
 		return result.Error
 	}
+
 	if result.RowsAffected != 1 {
 		return errors.New("reservation is no longer pending")
 	}
@@ -207,7 +207,8 @@ func CancelReservation(
 ) error {
 	result := tx.Exec(`
 		UPDATE reservation
-		SET status = 'CANCELLED'
+		SET status = 'CANCELLED',
+		    queue_position = NULL
 		WHERE reservation_id = ?
 		  AND status IN ('PENDING', 'NOTIFIED')
 	`, reservationID)
@@ -215,6 +216,7 @@ func CancelReservation(
 	if result.Error != nil {
 		return result.Error
 	}
+
 	if result.RowsAffected != 1 {
 		return errors.New("reservation is not active")
 	}
