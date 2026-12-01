@@ -433,22 +433,80 @@ func GetReservationQueue(db *gorm.DB) ([]ReservationQueueItem, error) {
 	return reservations, err
 }
 
-// ShiftQueuePositionsAfterApproval moves the remaining pending reservations
-// one position forward after a reservation has been approved.
-func ShiftQueuePositionsAfterApproval(
+// GetReservationBookID retrieves the book ID without acquiring a row lock.
+// The caller must subsequently lock the book before locking the reservation.
+func GetReservationBookID(
+	tx *gorm.DB,
+	reservationID int64,
+) (int, error) {
+	var bookID int
+
+	err := tx.Model(&model.Reservation{}).
+		Select("book_id").
+		Where("reservation_id = ?", reservationID).
+		Scan(&bookID).Error
+
+	if err != nil {
+		return 0, err
+	}
+
+	if bookID == 0 {
+		return 0, gorm.ErrRecordNotFound
+	}
+
+	return bookID, nil
+}
+
+// LockBookForQueue serializes queue mutations for a specific book.
+// Must be called inside the transaction before locking reservations
+// belonging to that book.
+func LockBookForQueue(
 	tx *gorm.DB,
 	bookID int,
-	approvedQueuePosition int,
+) error {
+	var lockedBookID int
+
+	err := tx.Raw(`
+		SELECT book_id
+		FROM book
+		WHERE book_id = ?
+		FOR UPDATE
+	`, bookID).Scan(&lockedBookID).Error
+
+	if err != nil {
+		return err
+	}
+
+	if lockedBookID == 0 {
+		return gorm.ErrRecordNotFound
+	}
+
+	return nil
+}
+
+// RecalculateQueuePositions assigns contiguous positions to all PENDING
+// reservations for the specified book using deterministic FIFO ordering.
+//
+// Must be called inside a transaction while the book row is locked.
+func RecalculateQueuePositions(
+	tx *gorm.DB,
+	bookID int,
 ) error {
 	return tx.Exec(`
-		UPDATE reservation
-		SET queue_position = queue_position - 1
-		WHERE book_id = ?
-		  AND status = 'PENDING'
-		  AND queue_position IS NOT NULL
-		  AND queue_position > ?
-	`,
-		bookID,
-		approvedQueuePosition,
-	).Error
+		WITH ranked AS (
+			SELECT
+				reservation_id,
+				ROW_NUMBER() OVER (
+					ORDER BY reservation_date ASC, reservation_id ASC
+				) AS new_position
+			FROM reservation
+			WHERE book_id = ?
+			  AND status = 'PENDING'
+		)
+		UPDATE reservation AS r
+		SET queue_position = ranked.new_position
+		FROM ranked
+		WHERE r.reservation_id = ranked.reservation_id
+		  AND r.queue_position IS DISTINCT FROM ranked.new_position
+	`, bookID).Error
 }

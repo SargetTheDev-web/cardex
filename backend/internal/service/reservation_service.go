@@ -222,25 +222,34 @@ func CreateReservation(
 
 		// Generate the next queue position.
 		// The book row is already locked, so concurrent
-		// reservation creation for this book is serialized.
-		var queuePosition int
-
-		if err := tx.Raw(`
-			SELECT COUNT(*) + 1
-			FROM reservation
-			WHERE book_id = ?
-			  AND status = 'PENDING'
-		`, input.BookID).Scan(&queuePosition).Error; err != nil {
-			return err
-		}
-
 		reservation := model.Reservation{
 			BookID:              input.BookID,
 			UserID:              userID,
 			PreferredPickupDate: pickupDate,
 			Status:              "PENDING",
-			QueuePosition:       &queuePosition,
+			QueuePosition:       nil,
 		}
+
+		// Recalculate the queue after insertion.
+		// The book row is already locked for this transaction.
+		if err := repository.RecalculateQueuePositions(
+			tx,
+			input.BookID,
+		); err != nil {
+			return err
+		}
+
+		// Retrieve the actual queue position assigned to the reservation.
+		var queuePosition int
+
+		if err := tx.Model(&model.Reservation{}).
+			Select("queue_position").
+			Where("reservation_id = ?", reservation.ReservationID).
+			Scan(&queuePosition).Error; err != nil {
+			return err
+		}
+
+		reservation.QueuePosition = &queuePosition
 
 		if notes != "" {
 			reservation.Reason = &notes
@@ -337,14 +346,18 @@ func ApproveReservation(
 	ip string,
 	userAgent string,
 ) (*ReservationResult, error) {
-	if reservationID <= 0 || staffID <= 0 {
+	if db == nil || reservationID <= 0 || staffID <= 0 {
 		return nil, ErrInvalidReservationRequest
 	}
 
 	var result model.Reservation
 
 	err := db.Transaction(func(tx *gorm.DB) error {
-		reservation, err := repository.LockReservationByID(tx, reservationID)
+		// Obtain the book ID without locking the reservation.
+		bookID, err := repository.GetReservationBookID(
+			tx,
+			reservationID,
+		)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrReservationNotFound
@@ -352,12 +365,41 @@ func ApproveReservation(
 			return err
 		}
 
+		// Serialize all queue mutations for this book.
+		if err := repository.LockBookForQueue(
+			tx,
+			bookID,
+		); err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrReservationNotFound
+			}
+			return err
+		}
+
+		// Lock the reservation after acquiring the book lock.
+		reservation, err := repository.LockReservationByID(
+			tx,
+			reservationID,
+		)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrReservationNotFound
+			}
+			return err
+		}
+
+		// Revalidate book association and status.
+		if reservation.BookID != bookID {
+			return ErrReservationNotFound
+		}
+
 		if reservation.Status != "PENDING" {
 			return ErrReservationNotActive
 		}
 
-		// Enforce FIFO among pending requests for the same book.
+		// Enforce FIFO based on reservation_date and reservation_id.
 		var earlierPending bool
+
 		if err := tx.Raw(`
 			SELECT EXISTS (
 				SELECT 1
@@ -385,13 +427,11 @@ func ApproveReservation(
 			return ErrReservationNotNextInQueue
 		}
 
-		// Preserve the queue position before approval.
-		approvedQueuePosition := 0
-		if reservation.QueuePosition != nil {
-			approvedQueuePosition = *reservation.QueuePosition
-		}
-
-		copy, err := repository.LockAvailableCopyForBook(tx, reservation.BookID)
+		// Lock and retrieve an available copy.
+		copy, err := repository.LockAvailableCopyForBook(
+			tx,
+			reservation.BookID,
+		)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrNoAvailableCopy
@@ -399,10 +439,14 @@ func ApproveReservation(
 			return err
 		}
 
-		if err := repository.MarkCopyReserved(tx, copy.CopyID); err != nil {
+		if err := repository.MarkCopyReserved(
+			tx,
+			copy.CopyID,
+		); err != nil {
 			return err
 		}
 
+		// Change reservation status and assign the copy.
 		if err := repository.ApproveReservation(
 			tx,
 			reservation.ReservationID,
@@ -411,15 +455,12 @@ func ApproveReservation(
 			return err
 		}
 
-		// Shift the remaining pending reservations forward.
-		if reservation.QueuePosition != nil {
-			if err := repository.ShiftQueuePositionsAfterApproval(
-				tx,
-				reservation.BookID,
-				approvedQueuePosition,
-			); err != nil {
-				return err
-			}
+		// Recalculate the remaining pending queue.
+		if err := repository.RecalculateQueuePositions(
+			tx,
+			reservation.BookID,
+		); err != nil {
+			return err
 		}
 
 		if err := notifyReservationDecision(
