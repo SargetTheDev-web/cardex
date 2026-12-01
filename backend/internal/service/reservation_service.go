@@ -105,6 +105,7 @@ func CreateReservation(
 			return ErrInvalidReservationRequest
 		}
 
+		// Validate the borrower's account.
 		account, err := repository.GetBorrowerAccount(tx, userID)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -220,8 +221,9 @@ func CreateReservation(
 			return ErrInvalidReservationRequest
 		}
 
-		// Generate the next queue position.
-		// The book row is already locked, so concurrent
+		// Create the reservation first.
+		// QueuePosition remains NULL temporarily inside
+		// the transaction.
 		reservation := model.Reservation{
 			BookID:              input.BookID,
 			UserID:              userID,
@@ -230,34 +232,50 @@ func CreateReservation(
 			QueuePosition:       nil,
 		}
 
-		// Recalculate the queue after insertion.
-		// The book row is already locked for this transaction.
+		if notes != "" {
+			reservation.Reason = &notes
+		}
+
+		// Insert the reservation to obtain its ID.
+		if err := repository.CreateReservation(
+			tx,
+			&reservation,
+		); err != nil {
+			return fmt.Errorf("create reservation: %w", err)
+		}
+
+		// Recalculate all pending queue positions.
+		// The book row is already locked.
 		if err := repository.RecalculateQueuePositions(
 			tx,
 			input.BookID,
 		); err != nil {
-			return err
+			return fmt.Errorf(
+				"recalculate reservation queue: %w",
+				err,
+			)
 		}
 
-		// Retrieve the actual queue position assigned to the reservation.
+		// Retrieve the queue position assigned to this reservation.
 		var queuePosition int
 
 		if err := tx.Model(&model.Reservation{}).
 			Select("queue_position").
 			Where("reservation_id = ?", reservation.ReservationID).
 			Scan(&queuePosition).Error; err != nil {
-			return err
+			return fmt.Errorf(
+				"retrieve reservation queue position: %w",
+				err,
+			)
+		}
+
+		if queuePosition < 1 {
+			return errors.New(
+				"failed to assign reservation queue position",
+			)
 		}
 
 		reservation.QueuePosition = &queuePosition
-
-		if notes != "" {
-			reservation.Reason = &notes
-		}
-
-		if err := repository.CreateReservation(tx, &reservation); err != nil {
-			return fmt.Errorf("%w: %v", ErrReservationConflict, err)
-		}
 
 		// Notify all active administrators and librarians.
 		var staffIDs []int
@@ -295,7 +313,10 @@ func CreateReservation(
 				tx,
 				&notification,
 			); err != nil {
-				return err
+				return fmt.Errorf(
+					"create staff reservation notification: %w",
+					err,
+				)
 			}
 		}
 
