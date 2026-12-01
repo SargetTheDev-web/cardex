@@ -5,6 +5,7 @@ package repository
 import (
 	"errors"
 	"strings"
+	"time"
 
 	model "backend/internal/models"
 
@@ -36,43 +37,187 @@ func GetAllBooks(db *gorm.DB) ([]model.Book, error) {
 	return books, nil
 }
 
-// GetBookByID retrieves one book and its author IDs.
-// GetBookByID retrieves one book, its author IDs,
-// and its physical copy availability summary.
-func GetBookByID(db *gorm.DB, bookID int) (model.Book, error) {
-	var book model.Book
-
-	err := db.First(&book, "book_id = ?", bookID).Error
-	if err != nil {
-		return model.Book{}, err
+// GetBookByID retrieves a book, its category, publisher,
+// authors, and physical copy availability summary.
+func GetBookByID(
+	db *gorm.DB,
+	bookID int,
+) (model.Book, error) {
+	if db == nil || bookID <= 0 {
+		return model.Book{}, gorm.ErrInvalidData
 	}
 
-	book.AuthorIDs, err = GetBookAuthorIDs(db, bookID)
-	if err != nil {
-		return model.Book{}, err
-	}
+	type bookDetailRow struct {
+		BookID          int       `gorm:"column:book_id"`
+		CategoryID      *int      `gorm:"column:category_id"`
+		ISBN            *string   `gorm:"column:isbn"`
+		Title           string    `gorm:"column:title"`
+		Edition         *string   `gorm:"column:edition"`
+		PublisherID     *int      `gorm:"column:publisher_id"`
+		PublicationYear *int      `gorm:"column:publication_year"`
+		Language        string    `gorm:"column:language"`
+		Description     *string   `gorm:"column:description"`
+		CreatedAt       time.Time `gorm:"column:created_at"`
+		UpdatedAt       time.Time `gorm:"column:updated_at"`
 
-	var availability struct {
+		CategoryInfoID          *int    `gorm:"column:category_info_id"`
+		CategoryInfoName        *string `gorm:"column:category_info_name"`
+		CategoryInfoDescription *string `gorm:"column:category_info_description"`
+
+		PublisherInfoID      *int    `gorm:"column:publisher_info_id"`
+		PublisherInfoName    *string `gorm:"column:publisher_info_name"`
+		PublisherInfoAddress *string `gorm:"column:publisher_info_address"`
+		PublisherInfoContact *string `gorm:"column:publisher_info_contact_number"`
+
 		AvailableBooks int64 `gorm:"column:available_books"`
 		TotalBooks     int64 `gorm:"column:total_books"`
 	}
 
-	err = db.Raw(`
+	var row bookDetailRow
+
+	// Query 1: Retrieve the book, category, publisher,
+	// and copy availability.
+	err := db.Raw(`
 		SELECT
-			COUNT(*) FILTER (
-				WHERE copy_status::text = 'AVAILABLE'
-			) AS available_books,
-			COUNT(*) AS total_books
-		FROM book_copy
-		WHERE book_id = ?
-	`, bookID).Scan(&availability).Error
+			b.book_id,
+			b.category_id,
+			b.isbn,
+			b.title,
+			b.edition,
+			b.publisher_id,
+			b.publication_year,
+			b.language,
+			b.description,
+			b.created_at,
+			b.updated_at,
+
+			c.category_id AS category_info_id,
+			c.category_name AS category_info_name,
+			c.description AS category_info_description,
+
+			p.publisher_id AS publisher_info_id,
+			p.publisher_name AS publisher_info_name,
+			p.address AS publisher_info_address,
+			p.contact_number AS publisher_info_contact_number,
+
+			COALESCE(copy_summary.available_books, 0)
+				AS available_books,
+
+			COALESCE(copy_summary.total_books, 0)
+				AS total_books
+
+		FROM book AS b
+
+		LEFT JOIN category AS c
+			ON c.category_id = b.category_id
+
+		LEFT JOIN publisher AS p
+			ON p.publisher_id = b.publisher_id
+
+		LEFT JOIN (
+			SELECT
+				book_id,
+				COUNT(*) FILTER (
+					WHERE copy_status::text = 'AVAILABLE'
+				) AS available_books,
+				COUNT(*) AS total_books
+			FROM book_copy
+			GROUP BY book_id
+		) AS copy_summary
+			ON copy_summary.book_id = b.book_id
+
+		WHERE b.book_id = ?
+	`, bookID).Scan(&row).Error
 
 	if err != nil {
 		return model.Book{}, err
 	}
 
-	book.AvailableBooks = availability.AvailableBooks
-	book.TotalBooks = availability.TotalBooks
+	if row.BookID == 0 {
+		return model.Book{}, gorm.ErrRecordNotFound
+	}
+
+	// Construct the book model.
+	book := model.Book{
+		BookID:          row.BookID,
+		CategoryID:      row.CategoryID,
+		ISBN:            row.ISBN,
+		Title:           row.Title,
+		Edition:         row.Edition,
+		PublisherID:     row.PublisherID,
+		PublicationYear: row.PublicationYear,
+		Language:        row.Language,
+		Description:     row.Description,
+		CreatedAt:       row.CreatedAt,
+		UpdatedAt:       row.UpdatedAt,
+		AvailableBooks:  row.AvailableBooks,
+		TotalBooks:      row.TotalBooks,
+	}
+
+	// Populate category information.
+	if row.CategoryInfoID != nil {
+		book.Category = &model.Category{
+			CategoryID: *row.CategoryInfoID,
+		}
+
+		if row.CategoryInfoName != nil {
+			book.Category.CategoryName = *row.CategoryInfoName
+		}
+
+		if row.CategoryInfoDescription != nil {
+			book.Category.Description = *row.CategoryInfoDescription
+		}
+	}
+
+	// Populate publisher information.
+	if row.PublisherInfoID != nil {
+		book.Publisher = &model.Publisher{
+			PublisherID: *row.PublisherInfoID,
+		}
+
+		if row.PublisherInfoName != nil {
+			book.Publisher.PublisherName = *row.PublisherInfoName
+		}
+
+		if row.PublisherInfoAddress != nil {
+			book.Publisher.Address = *row.PublisherInfoAddress
+		}
+
+		if row.PublisherInfoContact != nil {
+			book.Publisher.ContactNumber = *row.PublisherInfoContact
+		}
+	}
+
+	// Query 2: Retrieve authors.
+	err = db.Raw(`
+		SELECT
+			a.author_id,
+			a.author_name,
+			a.biography
+		FROM book_author AS ba
+		INNER JOIN author AS a
+			ON a.author_id = ba.author_id
+		WHERE ba.book_id = ?
+		ORDER BY a.author_id ASC
+	`, bookID).Scan(&book.Authors).Error
+
+	if err != nil {
+		return model.Book{}, err
+	}
+
+	if book.Authors == nil {
+		book.Authors = []model.Author{}
+	}
+
+	// Populate legacy author IDs.
+	book.AuthorIDs = make([]int, 0, len(book.Authors))
+
+	for _, author := range book.Authors {
+		book.AuthorIDs = append(
+			book.AuthorIDs,
+			author.AuthorID,
+		)
+	}
 
 	return book, nil
 }

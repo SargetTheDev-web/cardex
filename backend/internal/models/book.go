@@ -16,10 +16,16 @@ type Book struct {
 	Description     *string   `json:"description" gorm:"column:description"`
 	CreatedAt       time.Time `json:"created_at" gorm:"column:created_at"`
 	UpdatedAt       time.Time `json:"updated_at" gorm:"column:updated_at"`
-	AvailableBooks  int64     `json:"available_books" gorm:"-"`
-	TotalBooks      int64     `json:"total_books" gorm:"-"`
 
-	// Not a database column. Populated by the repository.
+	AvailableBooks int64 `json:"available_books" gorm:"-"`
+	TotalBooks     int64 `json:"total_books" gorm:"-"`
+
+	// Populated relationship data.
+	Category  *Category  `json:"category,omitempty" gorm:"-"`
+	Publisher *Publisher `json:"publisher,omitempty" gorm:"-"`
+	Authors   []Author   `json:"authors" gorm:"-"`
+
+	// Retained for compatibility.
 	AuthorIDs []int `json:"author_ids" gorm:"-"`
 }
 
