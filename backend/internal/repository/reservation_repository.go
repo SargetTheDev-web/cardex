@@ -432,3 +432,23 @@ func GetReservationQueue(db *gorm.DB) ([]ReservationQueueItem, error) {
 
 	return reservations, err
 }
+
+// ShiftQueuePositionsAfterApproval moves the remaining pending reservations
+// one position forward after a reservation has been approved.
+func ShiftQueuePositionsAfterApproval(
+	tx *gorm.DB,
+	bookID int,
+	approvedQueuePosition int,
+) error {
+	return tx.Exec(`
+		UPDATE reservation
+		SET queue_position = queue_position - 1
+		WHERE book_id = ?
+		  AND status = 'PENDING'
+		  AND queue_position IS NOT NULL
+		  AND queue_position > ?
+	`,
+		bookID,
+		approvedQueuePosition,
+	).Error
+}

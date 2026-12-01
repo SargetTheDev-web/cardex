@@ -354,8 +354,15 @@ func ApproveReservation(
 		).Scan(&earlierPending).Error; err != nil {
 			return err
 		}
+
 		if earlierPending {
 			return ErrReservationNotNextInQueue
+		}
+
+		// Preserve the queue position before approval.
+		approvedQueuePosition := 0
+		if reservation.QueuePosition != nil {
+			approvedQueuePosition = *reservation.QueuePosition
 		}
 
 		copy, err := repository.LockAvailableCopyForBook(tx, reservation.BookID)
@@ -376,6 +383,17 @@ func ApproveReservation(
 			copy.CopyID,
 		); err != nil {
 			return err
+		}
+
+		// Shift the remaining pending reservations forward.
+		if reservation.QueuePosition != nil {
+			if err := repository.ShiftQueuePositionsAfterApproval(
+				tx,
+				reservation.BookID,
+				approvedQueuePosition,
+			); err != nil {
+				return err
+			}
 		}
 
 		if err := notifyReservationDecision(
