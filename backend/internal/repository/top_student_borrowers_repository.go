@@ -15,6 +15,7 @@ type TopStudentBorrowerRow struct {
 	CourseProgram       *string   `json:"course_program"`
 	TotalBooksBorrowed  int64     `json:"total_books_borrowed"`
 	BooksReturnedOnTime int64     `json:"books_returned_on_time"`
+	LateReturns         int64     `json:"late_returns"`
 	LastBorrowDate      time.Time `json:"last_borrow_date"`
 	OverdueCount        int64     `json:"overdue_count"`
 	OverdueStatus       string    `json:"overdue_status"`
@@ -58,18 +59,32 @@ func GetTopStudentBorrowers(
 				up.institutional_id,
 				up.course::TEXT AS course_program,
 
+				-- Total books borrowed within reporting period
 				COUNT(l.loan_id)::BIGINT AS total_books_borrowed,
 
+				-- Books returned on or before due date
 				COUNT(l.loan_id) FILTER (
 					WHERE l.return_date IS NOT NULL
 					  AND l.return_date <= l.due_date
 				)::BIGINT AS books_returned_on_time,
 
+				-- Books returned after due date
+				COUNT(l.loan_id) FILTER (
+					WHERE l.return_date IS NOT NULL
+					  AND l.return_date > l.due_date
+				)::BIGINT AS late_returns,
+
+				-- Most recent borrowing date within reporting period
 				MAX(l.loan_date) AS last_borrow_date,
 
-				COUNT(l.loan_id) FILTER (
-					WHERE l.return_date IS NULL
-					  AND l.due_date < CURRENT_DATE
+				-- All currently outstanding overdue loans,
+				-- regardless of the reporting period
+				(
+					SELECT COUNT(*)
+					FROM loan ol
+					WHERE ol.user_id = u.user_id
+					  AND ol.return_date IS NULL
+					  AND ol.due_date < CURRENT_DATE
 				)::BIGINT AS overdue_count
 
 			FROM "user" u
@@ -108,6 +123,8 @@ func GetTopStudentBorrowers(
 				bs.*
 
 			FROM borrower_stats bs
+
+			-- Exclude students with currently outstanding overdue books
 			WHERE bs.overdue_count = 0
 		)
 
@@ -118,16 +135,23 @@ func GetTopStudentBorrowers(
 			es.course_program,
 			es.total_books_borrowed,
 			es.books_returned_on_time,
+			es.late_returns,
 			es.last_borrow_date,
 			es.overdue_count,
 
-			'0 — Clean' AS overdue_status
+			CASE
+				WHEN es.overdue_count = 0
+					THEN '0 — Clean'
+				ELSE
+					es.overdue_count::TEXT || ' — Overdue'
+			END AS overdue_status
 
 		FROM eligible_students es
 
 		WHERE es.rank <= 10
 
 		ORDER BY es.rank ASC
+
 	`, from, to).Scan(&result.Students).Error
 
 	if err != nil {
