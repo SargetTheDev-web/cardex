@@ -20,6 +20,9 @@ type Book struct {
 	AvailableBooks int64 `json:"available_books" gorm:"-"`
 	TotalBooks     int64 `json:"total_books" gorm:"-"`
 
+	IsAvailable         bool       `json:"is_available" gorm:"-"`
+	SoonestAvailability *time.Time `json:"soonest_availability" gorm:"-"`
+
 	// Populated relationship data.
 	Category  *Category  `json:"category,omitempty" gorm:"-"`
 	Publisher *Publisher `json:"publisher,omitempty" gorm:"-"`

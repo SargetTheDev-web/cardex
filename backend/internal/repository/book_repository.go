@@ -149,27 +149,39 @@ func GetAllBooks(db *gorm.DB) ([]model.Book, error) {
 	}
 
 	// --------------------------------------------------
-	// Query 5: Retrieve physical copy summaries.
+	// Query 5: Retrieve physical copy availability summaries.
 	// --------------------------------------------------
 
 	type bookCopySummary struct {
-		BookID         int   `gorm:"column:book_id"`
-		AvailableBooks int64 `gorm:"column:available_books"`
-		TotalBooks     int64 `gorm:"column:total_books"`
+		BookID              int        `gorm:"column:book_id"`
+		AvailableBooks      int64      `gorm:"column:available_books"`
+		TotalBooks          int64      `gorm:"column:total_books"`
+		SoonestAvailability *time.Time `gorm:"column:soonest_availability"`
 	}
 
 	var copySummaries []bookCopySummary
 
-	err = db.Table("book_copy").
+	err = db.Table("book_copy AS bc").
 		Select(`
-			book_id,
-			COUNT(*) FILTER (
-				WHERE copy_status::text = 'AVAILABLE'
-			) AS available_books,
-			COUNT(*) AS total_books
-		`).
-		Where("book_id IN ?", bookIDs).
-		Group("book_id").
+		bc.book_id,
+
+		COUNT(DISTINCT bc.copy_id) FILTER (
+			WHERE bc.copy_status::text = 'AVAILABLE'
+		) AS available_books,
+
+		COUNT(DISTINCT bc.copy_id) AS total_books,
+
+		MIN(l.due_date) FILTER (
+			WHERE l.loan_id IS NOT NULL
+		) AS soonest_availability
+	`).
+		Joins(`
+		LEFT JOIN loan AS l
+			ON l.copy_id = bc.copy_id
+			AND l.status::text IN ('BORROWED', 'OVERDUE')
+	`).
+		Where("bc.book_id IN ?", bookIDs).
+		Group("bc.book_id").
 		Scan(&copySummaries).Error
 
 	if err != nil {
@@ -217,17 +229,24 @@ func GetAllBooks(db *gorm.DB) ([]model.Book, error) {
 		if summary, exists := copyMap[book.BookID]; exists {
 			book.AvailableBooks = summary.AvailableBooks
 			book.TotalBooks = summary.TotalBooks
+
+			book.IsAvailable = summary.AvailableBooks > 0
+
+			// Only provide an estimated date when no copy is available.
+			if !book.IsAvailable {
+				book.SoonestAvailability = summary.SoonestAvailability
+			}
 		} else {
 			book.AvailableBooks = 0
 			book.TotalBooks = 0
+			book.IsAvailable = false
+			book.SoonestAvailability = nil
 		}
 	}
 
 	return books, nil
 }
 
-// GetBookByID retrieves a book, its category, publisher,
-// authors, and physical copy availability summary.
 func GetBookByID(
 	db *gorm.DB,
 	bookID int,
@@ -258,14 +277,15 @@ func GetBookByID(
 		PublisherInfoAddress *string `gorm:"column:publisher_info_address"`
 		PublisherInfoContact *string `gorm:"column:publisher_info_contact_number"`
 
-		AvailableBooks int64 `gorm:"column:available_books"`
-		TotalBooks     int64 `gorm:"column:total_books"`
+		AvailableBooks      int64      `gorm:"column:available_books"`
+		TotalBooks          int64      `gorm:"column:total_books"`
+		SoonestAvailability *time.Time `gorm:"column:soonest_availability"`
 	}
 
 	var row bookDetailRow
 
 	// Query 1: Retrieve the book, category, publisher,
-	// and copy availability.
+	// and physical copy availability.
 	err := db.Raw(`
 		SELECT
 			b.book_id,
@@ -293,7 +313,13 @@ func GetBookByID(
 				AS available_books,
 
 			COALESCE(copy_summary.total_books, 0)
-				AS total_books
+				AS total_books,
+
+			CASE
+				WHEN COALESCE(copy_summary.available_books, 0) = 0
+				THEN copy_summary.soonest_availability
+				ELSE NULL
+			END AS soonest_availability
 
 		FROM book AS b
 
@@ -305,13 +331,25 @@ func GetBookByID(
 
 		LEFT JOIN (
 			SELECT
-				book_id,
+				bc.book_id,
+
 				COUNT(*) FILTER (
-					WHERE copy_status::text = 'AVAILABLE'
+					WHERE bc.copy_status::text = 'AVAILABLE'
 				) AS available_books,
-				COUNT(*) AS total_books
-			FROM book_copy
-			GROUP BY book_id
+
+				COUNT(*) AS total_books,
+
+				MIN(l.due_date) FILTER (
+					WHERE l.loan_id IS NOT NULL
+				) AS soonest_availability
+
+			FROM book_copy AS bc
+
+			LEFT JOIN loan AS l
+				ON l.copy_id = bc.copy_id
+				AND l.status::text IN ('BORROWED', 'OVERDUE')
+
+			GROUP BY bc.book_id
 		) AS copy_summary
 			ON copy_summary.book_id = b.book_id
 
@@ -328,19 +366,20 @@ func GetBookByID(
 
 	// Construct the book model.
 	book := model.Book{
-		BookID:          row.BookID,
-		CategoryID:      row.CategoryID,
-		ISBN:            row.ISBN,
-		Title:           row.Title,
-		Edition:         row.Edition,
-		PublisherID:     row.PublisherID,
-		PublicationYear: row.PublicationYear,
-		Language:        row.Language,
-		Description:     row.Description,
-		CreatedAt:       row.CreatedAt,
-		UpdatedAt:       row.UpdatedAt,
-		AvailableBooks:  row.AvailableBooks,
-		TotalBooks:      row.TotalBooks,
+		BookID:              row.BookID,
+		CategoryID:          row.CategoryID,
+		ISBN:                row.ISBN,
+		Title:               row.Title,
+		Edition:             row.Edition,
+		PublisherID:         row.PublisherID,
+		PublicationYear:     row.PublicationYear,
+		Language:            row.Language,
+		Description:         row.Description,
+		CreatedAt:           row.CreatedAt,
+		UpdatedAt:           row.UpdatedAt,
+		AvailableBooks:      row.AvailableBooks,
+		TotalBooks:          row.TotalBooks,
+		SoonestAvailability: row.SoonestAvailability,
 	}
 
 	// Populate category information.
