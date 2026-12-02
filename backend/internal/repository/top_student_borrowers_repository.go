@@ -1,5 +1,3 @@
-// internal/repository/top_student_borrowers_repository.go
-
 package repository
 
 import (
@@ -9,7 +7,7 @@ import (
 )
 
 type TopStudentBorrowerRow struct {
-	Rank                int       `json:"rank"`
+	Rank                *int      `json:"rank"`
 	StudentName         string    `json:"student_name"`
 	InstitutionalID     *string   `json:"institutional_id"`
 	CourseProgram       *string   `json:"course_program"`
@@ -21,7 +19,8 @@ type TopStudentBorrowerRow struct {
 }
 
 type TopStudentBorrowersResult struct {
-	Students []TopStudentBorrowerRow `json:"students"`
+	Students        []TopStudentBorrowerRow `json:"students"`
+	OverdueStudents []TopStudentBorrowerRow `json:"overdue_students"`
 }
 
 func GetTopStudentBorrowers(
@@ -31,7 +30,13 @@ func GetTopStudentBorrowers(
 ) (TopStudentBorrowersResult, error) {
 
 	result := TopStudentBorrowersResult{
-		Students: make([]TopStudentBorrowerRow, 0),
+		Students:        make([]TopStudentBorrowerRow, 0),
+		OverdueStudents: make([]TopStudentBorrowerRow, 0),
+	}
+
+	var rows []struct {
+		TopStudentBorrowerRow
+		IsEligible bool `gorm:"column:is_eligible"`
 	}
 
 	err := db.Raw(`
@@ -104,7 +109,7 @@ func GetTopStudentBorrowers(
 			HAVING COUNT(l.loan_id) > 0
 		),
 
-		ranked_students AS (
+		eligible_students AS (
 			SELECT
 				ROW_NUMBER() OVER (
 					ORDER BY
@@ -113,43 +118,105 @@ func GetTopStudentBorrowers(
 						bs.user_id ASC
 				)::INT AS rank,
 
-				bs.student_name,
-				bs.institutional_id,
-				bs.course_program,
-				bs.total_books_borrowed,
-				bs.books_returned_on_time,
-				bs.last_borrow_date,
-				bs.overdue_count
+				bs.*
 
 			FROM borrower_stats bs
+			WHERE bs.overdue_count = 0
+		),
+
+		overdue_students AS (
+			SELECT
+				bs.*,
+
+				ROW_NUMBER() OVER (
+					ORDER BY
+						bs.total_books_borrowed DESC,
+						bs.student_name ASC,
+						bs.user_id ASC
+				)::INT AS display_order
+
+			FROM borrower_stats bs
+			WHERE bs.overdue_count > 0
+		),
+
+		combined_results AS (
+
+			-- Eligible Top 10
+			SELECT
+				es.rank,
+				es.student_name,
+				es.institutional_id,
+				es.course_program,
+				es.total_books_borrowed,
+				es.books_returned_on_time,
+				es.last_borrow_date,
+				es.overdue_count,
+				TRUE AS is_eligible
+
+			FROM eligible_students es
+			WHERE es.rank <= 10
+
+			UNION ALL
+
+			-- Students excluded due to overdue records
+			SELECT
+				NULL::INT AS rank,
+				os.student_name,
+				os.institutional_id,
+				os.course_program,
+				os.total_books_borrowed,
+				os.books_returned_on_time,
+				os.last_borrow_date,
+				os.overdue_count,
+				FALSE AS is_eligible
+
+			FROM overdue_students os
+			WHERE os.display_order <= 10
 		)
 
 		SELECT
-			rs.rank,
-			rs.student_name,
-			rs.institutional_id,
-			rs.course_program,
-			rs.total_books_borrowed,
-			rs.books_returned_on_time,
-			rs.last_borrow_date,
-			rs.overdue_count,
+			cr.rank,
+			cr.student_name,
+			cr.institutional_id,
+			cr.course_program,
+			cr.total_books_borrowed,
+			cr.books_returned_on_time,
+			cr.last_borrow_date,
+			cr.overdue_count,
 
 			CASE
-				WHEN rs.overdue_count = 0
+				WHEN cr.overdue_count = 0
 					THEN '0 — Clean'
 				ELSE
-					rs.overdue_count::TEXT || ' — Overdue'
-			END AS overdue_status
+					cr.overdue_count::TEXT || ' — Overdue'
+			END AS overdue_status,
 
-		FROM ranked_students rs
+			cr.is_eligible
 
-		WHERE rs.rank <= 10
+		FROM combined_results cr
 
-		ORDER BY rs.rank ASC
-	`, from, to).Scan(&result.Students).Error
+		ORDER BY
+			cr.is_eligible DESC,
+			cr.rank ASC NULLS LAST,
+			cr.total_books_borrowed DESC
+	`, from, to).Scan(&rows).Error
 
 	if err != nil {
 		return result, err
+	}
+
+	for _, row := range rows {
+		if row.IsEligible {
+			result.Students = append(
+				result.Students,
+				row.TopStudentBorrowerRow,
+			)
+		} else {
+			result.OverdueStudents = append(
+				result.OverdueStudents,
+				row.TopStudentBorrowerRow,
+			)
+		}
 	}
 
 	return result, nil
