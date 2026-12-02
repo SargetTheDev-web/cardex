@@ -112,21 +112,21 @@ func GetTopStudentBorrowers(
 		),
 
 		eligible_students AS (
-			SELECT
-				ROW_NUMBER() OVER (
-					ORDER BY
-						bs.total_books_borrowed DESC,
-						bs.student_name ASC,
-						bs.user_id ASC
-				)::INT AS rank,
+    SELECT
+        ROW_NUMBER() OVER (
+            ORDER BY
+                bs.total_books_borrowed DESC,
+                bs.student_name ASC,
+                bs.user_id ASC
+        )::INT AS rank,
 
-				bs.*
+        bs.*
 
-			FROM borrower_stats bs
+    FROM borrower_stats bs
 
-			-- Exclude students with currently outstanding overdue books
-			WHERE bs.overdue_count = 0
-		)
+    WHERE bs.overdue_count = 0
+      AND bs.late_returns = 0
+)
 
 		SELECT
 			es.rank,
