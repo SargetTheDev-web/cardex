@@ -1,5 +1,7 @@
 // internal/repository/top_student_borrowers_repository.go
 
+// internal/repository/top_student_borrowers_repository.go
+
 package repository
 
 import (
@@ -35,6 +37,14 @@ func GetTopStudentBorrowers(
 		Students: make([]TopStudentBorrowerRow, 0),
 	}
 
+	if db == nil {
+		return result, gorm.ErrInvalidDB
+	}
+
+	if from.After(to) {
+		return result, gorm.ErrInvalidData
+	}
+
 	err := db.Raw(`
 		WITH borrower_stats AS (
 			SELECT
@@ -59,26 +69,26 @@ func GetTopStudentBorrowers(
 				up.institutional_id,
 				up.course::TEXT AS course_program,
 
-				-- Total books borrowed within reporting period
+				-- Borrowing statistics: selected reporting period only
 				COUNT(l.loan_id)::BIGINT AS total_books_borrowed,
 
-				-- Books returned on or before due date
 				COUNT(l.loan_id) FILTER (
 					WHERE l.return_date IS NOT NULL
 					  AND l.return_date <= l.due_date
 				)::BIGINT AS books_returned_on_time,
 
-				-- Books returned after due date
-				COUNT(l.loan_id) FILTER (
-					WHERE l.return_date IS NOT NULL
-					  AND l.return_date > l.due_date
-				)::BIGINT AS late_returns,
-
-				-- Most recent borrowing date within reporting period
 				MAX(l.loan_date) AS last_borrow_date,
 
-				-- All currently outstanding overdue loans,
-				-- regardless of the reporting period
+				-- Historical late returns: ALL borrowing history
+				(
+					SELECT COUNT(*)
+					FROM loan hl
+					WHERE hl.user_id = u.user_id
+					  AND hl.return_date IS NOT NULL
+					  AND hl.return_date > hl.due_date
+				)::BIGINT AS late_returns,
+
+				-- Currently outstanding overdue loans: ALL history
 				(
 					SELECT COUNT(*)
 					FROM loan ol
@@ -112,21 +122,22 @@ func GetTopStudentBorrowers(
 		),
 
 		eligible_students AS (
-    SELECT
-        ROW_NUMBER() OVER (
-            ORDER BY
-                bs.total_books_borrowed DESC,
-                bs.student_name ASC,
-                bs.user_id ASC
-        )::INT AS rank,
+			SELECT
+				ROW_NUMBER() OVER (
+					ORDER BY
+						bs.total_books_borrowed DESC,
+						bs.student_name ASC,
+						bs.user_id ASC
+				)::INT AS rank,
 
-        bs.*
+				bs.*
 
-    FROM borrower_stats bs
+			FROM borrower_stats bs
 
-    WHERE bs.overdue_count = 0
-      AND bs.late_returns = 0
-)
+			-- Eligibility uses the student's entire borrowing history
+			WHERE bs.late_returns = 0
+			  AND bs.overdue_count = 0
+		)
 
 		SELECT
 			es.rank,
