@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -35,6 +36,11 @@ type InventoryReportFilters struct {
 	ToDate         string `json:"to_date"`
 	Category       string `json:"category"`
 	Role           string `json:"role"`
+	RecordType     string `json:"record_type"`
+	Publisher      string `json:"publisher"`
+	SearchTerm     string `json:"search_term"`
+	CopyStatus     string `json:"copy_status"`
+	ShelfLocation  string `json:"shelf_location"`
 }
 
 type InventoryReportSummary struct {
@@ -57,6 +63,8 @@ type InventoryCategoryItem struct {
 
 func GetInventoryReportHandler(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
+
+		// Date range
 		fromDate, err := time.Parse("2006-01-02", c.Query("from_date"))
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{
@@ -83,6 +91,21 @@ func GetInventoryReportHandler(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
+		// Dataset selector. Defaults to books for backward compatibility.
+		recordType := strings.ToLower(strings.TrimSpace(c.DefaultQuery(
+			"record_type",
+			"books",
+		)))
+
+		if recordType != "books" && recordType != "book_copies" {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status": 400,
+				"error":  "record_type must be either 'books' or 'book_copies'",
+			})
+			return
+		}
+
+		// Shared category filter
 		categoryID, err := parseOptionalPositiveInt(c.Query("category_id"))
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{
@@ -92,11 +115,67 @@ func GetInventoryReportHandler(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
+		// Existing summary filter
 		roleID, err := parseOptionalPositiveInt(c.Query("role_id"))
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"status": 400,
 				"error":  "role_id must be a positive integer",
+			})
+			return
+		}
+
+		// Books-only filter
+		publisherID, err := parseOptionalPositiveInt(c.Query("publisher_id"))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status": 400,
+				"error":  "publisher_id must be a positive integer",
+			})
+			return
+		}
+
+		searchTerm := strings.TrimSpace(c.Query("search_term"))
+		if len(searchTerm) > 100 {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status": 400,
+				"error":  "search_term must not exceed 100 characters",
+			})
+			return
+		}
+
+		// Book-copy-only filters
+		copyStatus := strings.TrimSpace(c.Query("copy_status"))
+		if len(copyStatus) > 30 {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status": 400,
+				"error":  "copy_status must not exceed 30 characters",
+			})
+			return
+		}
+
+		shelfLocation := strings.TrimSpace(c.Query("shelf_location"))
+		if len(shelfLocation) > 100 {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status": 400,
+				"error":  "shelf_location must not exceed 100 characters",
+			})
+			return
+		}
+
+		// Avoid silently ignoring filters that do not apply to the selected dataset.
+		if recordType == "books" && (copyStatus != "" || shelfLocation != "") {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status": 400,
+				"error":  "copy_status and shelf_location require record_type=book_copies",
+			})
+			return
+		}
+
+		if recordType == "book_copies" && (publisherID != nil || searchTerm != "") {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status": 400,
+				"error":  "publisher_id and search_term require record_type=books",
 			})
 			return
 		}
@@ -107,6 +186,11 @@ func GetInventoryReportHandler(db *gorm.DB) gin.HandlerFunc {
 			toDate,
 			categoryID,
 			roleID,
+			recordType,
+			publisherID,
+			searchTerm,
+			copyStatus,
+			shelfLocation,
 		)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{
@@ -116,6 +200,7 @@ func GetInventoryReportHandler(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
+		// Holdings by category
 		categories := make([]InventoryCategoryItem, 0, len(rows.Categories))
 		var totalCopies int64
 
@@ -125,6 +210,7 @@ func GetInventoryReportHandler(db *gorm.DB) gin.HandlerFunc {
 
 		for _, row := range rows.Categories {
 			percentage := 0.0
+
 			if totalCopies > 0 {
 				percentage = float64(row.Count) / float64(totalCopies) * 100
 			}
@@ -140,6 +226,7 @@ func GetInventoryReportHandler(db *gorm.DB) gin.HandlerFunc {
 			return categories[i].Name < categories[j].Name
 		})
 
+		// Filter labels
 		categoryLabel := "All categories"
 		if categoryID != nil {
 			categoryLabel = "Category ID: " + strconv.Itoa(*categoryID)
@@ -148,6 +235,24 @@ func GetInventoryReportHandler(db *gorm.DB) gin.HandlerFunc {
 		roleLabel := "All users"
 		if roleID != nil {
 			roleLabel = "Role ID: " + strconv.Itoa(*roleID)
+		}
+
+		publisherLabel := "All publishers"
+		if publisherID != nil {
+			publisherLabel = "Publisher ID: " + strconv.Itoa(*publisherID)
+		}
+
+		// Populate the selected dataset.
+		transactions := make([]any, 0)
+
+		if recordType == "books" {
+			for _, book := range rows.Books {
+				transactions = append(transactions, book)
+			}
+		} else {
+			for _, copy := range rows.BookCopies {
+				transactions = append(transactions, copy)
+			}
 		}
 
 		response := InventoryReportResponse{
@@ -162,6 +267,11 @@ func GetInventoryReportHandler(db *gorm.DB) gin.HandlerFunc {
 					ToDate:         toDate.Format("2006-01-02"),
 					Category:       categoryLabel,
 					Role:           roleLabel,
+					RecordType:     recordType,
+					Publisher:      publisherLabel,
+					SearchTerm:     searchTerm,
+					CopyStatus:     copyStatus,
+					ShelfLocation:  shelfLocation,
 				},
 			},
 			Summary: InventoryReportSummary{
@@ -174,7 +284,7 @@ func GetInventoryReportHandler(db *gorm.DB) gin.HandlerFunc {
 				TotalRecords: totalCopies,
 				Items:        categories,
 			},
-			Transactions: []any{},
+			Transactions: transactions,
 		}
 
 		c.JSON(http.StatusOK, response)

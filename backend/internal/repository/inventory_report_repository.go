@@ -14,12 +14,51 @@ type InventoryCategoryRow struct {
 	Count        int64  `gorm:"column:count"`
 }
 
+type InventoryBookRow struct {
+	BookID          int       `json:"book_id" gorm:"column:book_id"`
+	ISBN            *string   `json:"isbn" gorm:"column:isbn"`
+	Title           string    `json:"title" gorm:"column:title"`
+	Authors         string    `json:"authors" gorm:"column:authors"`
+	Edition         *string   `json:"edition" gorm:"column:edition"`
+	CategoryName    string    `json:"category_name" gorm:"column:category_name"`
+	PublisherName   string    `json:"publisher_name" gorm:"column:publisher_name"`
+	PublicationYear *int      `json:"publication_year" gorm:"column:publication_year"`
+	Language        *string   `json:"language" gorm:"column:language"`
+	TotalCopies     int64     `json:"total_copies" gorm:"column:total_copies"`
+	AvailableCopies int64     `json:"available_copies" gorm:"column:available_copies"`
+	BorrowedCopies  int64     `json:"borrowed_copies" gorm:"column:borrowed_copies"`
+	ReservedCopies  int64     `json:"reserved_copies" gorm:"column:reserved_copies"`
+	DamagedCopies   int64     `json:"damaged_copies" gorm:"column:damaged_copies"`
+	LostCopies      int64     `json:"lost_copies" gorm:"column:lost_copies"`
+	ShelfLocations  *string   `json:"shelf_locations" gorm:"column:shelf_locations"`
+	CreatedAt       time.Time `json:"created_at" gorm:"column:created_at"`
+	UpdatedAt       time.Time `json:"updated_at" gorm:"column:updated_at"`
+}
+
+type InventoryBookCopyRow struct {
+	BookID          int       `json:"book_id" gorm:"column:book_id"`
+	CopyID          int       `json:"copy_id" gorm:"column:copy_id"`
+	Barcode         *string   `json:"barcode" gorm:"column:barcode"`
+	ISBN            *string   `json:"isbn" gorm:"column:isbn"`
+	Title           string    `json:"title" gorm:"column:title"`
+	Authors         string    `json:"authors" gorm:"column:authors"`
+	Edition         *string   `json:"edition" gorm:"column:edition"`
+	CategoryName    string    `json:"category_name" gorm:"column:category_name"`
+	PublisherName   string    `json:"publisher_name" gorm:"column:publisher_name"`
+	PublicationYear *int      `json:"publication_year" gorm:"column:publication_year"`
+	ShelfLocation   *string   `json:"shelf_location" gorm:"column:shelf_location"`
+	CopyStatus      string    `json:"copy_status" gorm:"column:copy_status"`
+	CopyAddedAt     time.Time `json:"copy_added_at" gorm:"column:copy_added_at"`
+}
+
 type InventoryReportRows struct {
 	TitlesRepresented int64
 	Borrowed          int64
 	Returned          int64
 	OnHold            int64
 	Categories        []InventoryCategoryRow
+	Books             []InventoryBookRow
+	BookCopies        []InventoryBookCopyRow
 }
 
 func GetInventoryReport(
@@ -28,15 +67,33 @@ func GetInventoryReport(
 	toDate time.Time,
 	categoryID *int,
 	roleID *int,
+	recordType string,
+	publisherID *int,
+	searchTerm string,
+	copyStatus string,
+	shelfLocation string,
 ) (*InventoryReportRows, error) {
-	result := &InventoryReportRows{}
 
-	// Current inventory metrics. Category filtering applies to all three.
+	if db == nil {
+		return nil, gorm.ErrInvalidDB
+	}
+
+	result := &InventoryReportRows{
+		Categories: make([]InventoryCategoryRow, 0),
+		Books:      make([]InventoryBookRow, 0),
+		BookCopies: make([]InventoryBookCopyRow, 0),
+	}
+
+	// Current inventory summary.
 	err := db.Raw(`
 		SELECT
 			COUNT(DISTINCT b.book_id) AS titles_represented,
-			COUNT(*) FILTER (WHERE bc.copy_status = 'BORROWED') AS borrowed,
-			COUNT(*) FILTER (WHERE bc.copy_status = 'RESERVED') AS on_hold
+			COUNT(*) FILTER (
+				WHERE bc.copy_status::text = 'BORROWED'
+			) AS borrowed,
+			COUNT(*) FILTER (
+				WHERE bc.copy_status::text = 'RESERVED'
+			) AS on_hold
 		FROM book_copy bc
 		JOIN book b ON b.book_id = bc.book_id
 		WHERE (?::int IS NULL OR b.category_id = ?)
@@ -52,7 +109,7 @@ func GetInventoryReport(
 		return nil, err
 	}
 
-	// Returned copies during the selected period.
+	// Returned copies during the selected reporting period.
 	err = db.Raw(`
 		SELECT COUNT(*)
 		FROM loan l
@@ -76,7 +133,7 @@ func GetInventoryReport(
 		return nil, err
 	}
 
-	// Holdings by category. Include categories with zero copies.
+	// Holdings by category.
 	err = db.Raw(`
 		SELECT
 			c.category_id,
@@ -94,6 +151,176 @@ func GetInventoryReport(
 	).Scan(&result.Categories).Error
 	if err != nil {
 		return nil, err
+	}
+
+	// Retrieve book catalog records.
+	if recordType == "books" {
+		err = db.Raw(`
+			WITH book_authors AS (
+				SELECT
+					ba.book_id,
+					STRING_AGG(
+						a.author_name,
+						', '
+						ORDER BY a.author_name
+					) AS authors
+				FROM book_author ba
+				JOIN author a ON a.author_id = ba.author_id
+				GROUP BY ba.book_id
+			),
+
+			copy_summary AS (
+				SELECT
+					bc.book_id,
+					COUNT(*) AS total_copies,
+
+					COUNT(*) FILTER (
+						WHERE bc.copy_status::text ILIKE 'available'
+					) AS available_copies,
+
+					COUNT(*) FILTER (
+						WHERE bc.copy_status::text ILIKE 'borrowed'
+						   OR bc.copy_status::text ILIKE 'checked_out'
+					) AS borrowed_copies,
+
+					COUNT(*) FILTER (
+						WHERE bc.copy_status::text ILIKE 'reserved'
+					) AS reserved_copies,
+
+					COUNT(*) FILTER (
+						WHERE bc.copy_status::text ILIKE 'damaged'
+					) AS damaged_copies,
+
+					COUNT(*) FILTER (
+						WHERE bc.copy_status::text ILIKE 'lost'
+					) AS lost_copies,
+
+					STRING_AGG(
+						DISTINCT bc.shelf_location,
+						', '
+						ORDER BY bc.shelf_location
+					) FILTER (
+						WHERE bc.shelf_location IS NOT NULL
+						  AND bc.shelf_location <> ''
+					) AS shelf_locations
+
+				FROM book_copy bc
+				GROUP BY bc.book_id
+			)
+
+			SELECT
+				b.book_id,
+				b.isbn,
+				b.title,
+				COALESCE(ba.authors, 'Unassigned') AS authors,
+				b.edition,
+				COALESCE(c.category_name, 'Uncategorized') AS category_name,
+				COALESCE(p.publisher_name, 'Unknown Publisher') AS publisher_name,
+				b.publication_year,
+				b.language,
+				COALESCE(cs.total_copies, 0) AS total_copies,
+				COALESCE(cs.available_copies, 0) AS available_copies,
+				COALESCE(cs.borrowed_copies, 0) AS borrowed_copies,
+				COALESCE(cs.reserved_copies, 0) AS reserved_copies,
+				COALESCE(cs.damaged_copies, 0) AS damaged_copies,
+				COALESCE(cs.lost_copies, 0) AS lost_copies,
+				cs.shelf_locations,
+				b.created_at,
+				b.updated_at
+
+			FROM book b
+
+			LEFT JOIN category c ON c.category_id = b.category_id
+			LEFT JOIN publisher p ON p.publisher_id = b.publisher_id
+			LEFT JOIN book_authors ba ON ba.book_id = b.book_id
+			LEFT JOIN copy_summary cs ON cs.book_id = b.book_id
+
+			WHERE (?::int IS NULL OR b.category_id = ?)
+			  AND (?::int IS NULL OR b.publisher_id = ?)
+			  AND (
+					? = ''
+					OR b.title ILIKE '%' || ? || '%'
+					OR COALESCE(b.isbn, '') ILIKE '%' || ? || '%'
+			  )
+
+			ORDER BY b.title ASC, b.book_id ASC
+		`,
+			categoryID, categoryID,
+			publisherID, publisherID,
+			searchTerm, searchTerm, searchTerm,
+		).Scan(&result.Books).Error
+
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Retrieve individual physical book copies.
+	if recordType == "book_copies" {
+		err = db.Raw(`
+			SELECT
+				b.book_id,
+				bc.copy_id,
+				bc.barcode,
+				b.isbn,
+				b.title,
+
+				COALESCE(
+					STRING_AGG(
+						DISTINCT a.author_name,
+						', '
+						ORDER BY a.author_name
+					),
+					'Unassigned'
+				) AS authors,
+
+				b.edition,
+				COALESCE(c.category_name, 'Uncategorized') AS category_name,
+				COALESCE(p.publisher_name, 'Unknown Publisher') AS publisher_name,
+				b.publication_year,
+				bc.shelf_location,
+				bc.copy_status::text AS copy_status,
+				bc.created_at AS copy_added_at
+
+			FROM book_copy bc
+
+			JOIN book b ON b.book_id = bc.book_id
+			LEFT JOIN category c ON c.category_id = b.category_id
+			LEFT JOIN publisher p ON p.publisher_id = b.publisher_id
+			LEFT JOIN book_author ba ON ba.book_id = b.book_id
+			LEFT JOIN author a ON a.author_id = ba.author_id
+
+			WHERE (? = '' OR bc.copy_status::text ILIKE ?)
+			  AND (
+					? = ''
+					OR bc.shelf_location ILIKE '%' || ? || '%'
+			  )
+			  AND (?::int IS NULL OR b.category_id = ?)
+
+			GROUP BY
+				b.book_id,
+				bc.copy_id,
+				bc.barcode,
+				b.isbn,
+				b.title,
+				b.edition,
+				c.category_name,
+				p.publisher_name,
+				b.publication_year,
+				bc.shelf_location,
+				bc.copy_status,
+				bc.created_at
+
+			ORDER BY b.title ASC, bc.copy_id ASC
+		`,
+			copyStatus, copyStatus,
+			shelfLocation, shelfLocation,
+			categoryID, categoryID,
+		).Scan(&result.BookCopies).Error
+
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return result, nil
