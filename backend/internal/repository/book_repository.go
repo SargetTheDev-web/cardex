@@ -589,11 +589,7 @@ func GetBookCatalogSummary(db *gorm.DB) (BookCatalogSummary, error) {
 
     (SELECT COUNT(*)
      FROM loan
-     WHERE status::text = 'OVERDUE'
-        OR (
-            status::text = 'BORROWED'
-            AND due_date < CURRENT_DATE
-        )) AS overdue_loans,
+     WHERE status::text = 'OVERDUE') AS overdue_loans,
 
     (SELECT COUNT(*)
      FROM reservation
