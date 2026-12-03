@@ -56,9 +56,11 @@ type InventoryReportRows struct {
 	Borrowed          int64
 	Returned          int64
 	OnHold            int64
-	Categories        []InventoryCategoryRow
-	Books             []InventoryBookRow
-	BookCopies        []InventoryBookCopyRow
+	Overdue           int64
+
+	Categories []InventoryCategoryRow
+	Books      []InventoryBookRow
+	BookCopies []InventoryBookCopyRow
 }
 
 func GetInventoryReport(
@@ -78,45 +80,91 @@ func GetInventoryReport(
 		return nil, gorm.ErrInvalidDB
 	}
 
+	if recordType != "books" && recordType != "book_copies" {
+		return nil, gorm.ErrInvalidData
+	}
+
 	result := &InventoryReportRows{
 		Categories: make([]InventoryCategoryRow, 0),
 		Books:      make([]InventoryBookRow, 0),
 		BookCopies: make([]InventoryBookCopyRow, 0),
 	}
 
-	// Current inventory summary.
+	// =====================================================
+	// 1. CURRENT INVENTORY SUMMARY
+	// =====================================================
+	// These are current inventory metrics.
+	// They are not restricted by fromDate or toDate.
+	//
+	// TitlesRepresented = all book catalog records.
+	// Borrowed          = currently borrowed physical copies.
+	// OnHold            = currently reserved physical copies.
+	// Overdue           = outstanding loans past their due date.
+	//
+	// Category filtering applies to all four metrics.
+
 	err := db.Raw(`
 		SELECT
-			COUNT(DISTINCT b.book_id) AS titles_represented,
-			COUNT(*) FILTER (
-				WHERE bc.copy_status::text = 'BORROWED'
+			(
+				SELECT COUNT(*)
+				FROM book b
+				WHERE (?::int IS NULL OR b.category_id = ?)
+			) AS titles_represented,
+
+			(
+				SELECT COUNT(*)
+				FROM book_copy bc
+				JOIN book b ON b.book_id = bc.book_id
+				WHERE UPPER(bc.copy_status::text) = 'BORROWED'
+				  AND (?::int IS NULL OR b.category_id = ?)
 			) AS borrowed,
-			COUNT(*) FILTER (
-				WHERE bc.copy_status::text = 'RESERVED'
-			) AS on_hold
-		FROM book_copy bc
-		JOIN book b ON b.book_id = bc.book_id
-		WHERE (?::int IS NULL OR b.category_id = ?)
+
+			(
+				SELECT COUNT(*)
+				FROM book_copy bc
+				JOIN book b ON b.book_id = bc.book_id
+				WHERE UPPER(bc.copy_status::text) = 'RESERVED'
+				  AND (?::int IS NULL OR b.category_id = ?)
+			) AS on_hold,
+
+			(
+				SELECT COUNT(*)
+				FROM loan l
+				JOIN book_copy bc ON bc.copy_id = l.copy_id
+				JOIN book b ON b.book_id = bc.book_id
+				WHERE l.return_date IS NULL
+				  AND l.due_date < CURRENT_DATE
+				  AND (?::int IS NULL OR b.category_id = ?)
+			) AS overdue
 	`,
-		categoryID,
-		categoryID,
+		categoryID, categoryID,
+		categoryID, categoryID,
+		categoryID, categoryID,
+		categoryID, categoryID,
 	).Row().Scan(
 		&result.TitlesRepresented,
 		&result.Borrowed,
 		&result.OnHold,
+		&result.Overdue,
 	)
+
 	if err != nil {
 		return nil, err
 	}
 
-	// Returned copies during the selected reporting period.
+	// =====================================================
+	// 2. RETURNED COPIES DURING REPORTING PERIOD
+	// =====================================================
+	// Returned is historical, so the date range applies.
+	// Role and category filters are also applied here.
+
 	err = db.Raw(`
 		SELECT COUNT(*)
 		FROM loan l
 		JOIN book_copy bc ON bc.copy_id = l.copy_id
 		JOIN book b ON b.book_id = bc.book_id
 		JOIN "user" u ON u.user_id = l.user_id
-		WHERE l.status = 'RETURNED'
+		WHERE l.status::text = 'RETURNED'
 		  AND l.return_date >= ?::date
 		  AND l.return_date < (?::date + INTERVAL '1 day')
 		  AND (?::int IS NULL OR b.category_id = ?)
@@ -129,31 +177,44 @@ func GetInventoryReport(
 		roleID,
 		roleID,
 	).Row().Scan(&result.Returned)
+
 	if err != nil {
 		return nil, err
 	}
 
-	// Holdings by category.
+	// =====================================================
+	// 3. HOLDINGS BY CATEGORY
+	// =====================================================
+	// Includes categories with zero copies.
+
 	err = db.Raw(`
 		SELECT
 			c.category_id,
 			c.category_name,
 			COUNT(bc.copy_id) AS count
 		FROM category c
-		LEFT JOIN book b ON b.category_id = c.category_id
-		LEFT JOIN book_copy bc ON bc.book_id = b.book_id
+		LEFT JOIN book b
+			ON b.category_id = c.category_id
+		LEFT JOIN book_copy bc
+			ON bc.book_id = b.book_id
 		WHERE (?::int IS NULL OR c.category_id = ?)
-		GROUP BY c.category_id, c.category_name
+		GROUP BY
+			c.category_id,
+			c.category_name
 		ORDER BY c.category_name
 	`,
 		categoryID,
 		categoryID,
 	).Scan(&result.Categories).Error
+
 	if err != nil {
 		return nil, err
 	}
 
-	// Retrieve book catalog records.
+	// =====================================================
+	// 4. BOOK CATALOG TRANSACTIONS
+	// =====================================================
+
 	if recordType == "books" {
 		err = db.Raw(`
 			WITH book_authors AS (
@@ -165,7 +226,8 @@ func GetInventoryReport(
 						ORDER BY a.author_name
 					) AS authors
 				FROM book_author ba
-				JOIN author a ON a.author_id = ba.author_id
+				JOIN author a
+					ON a.author_id = ba.author_id
 				GROUP BY ba.book_id
 			),
 
@@ -175,24 +237,26 @@ func GetInventoryReport(
 					COUNT(*) AS total_copies,
 
 					COUNT(*) FILTER (
-						WHERE bc.copy_status::text ILIKE 'available'
+						WHERE UPPER(bc.copy_status::text) = 'AVAILABLE'
 					) AS available_copies,
 
 					COUNT(*) FILTER (
-						WHERE bc.copy_status::text ILIKE 'borrowed'
-						   OR bc.copy_status::text ILIKE 'checked_out'
+						WHERE UPPER(bc.copy_status::text) IN (
+							'BORROWED',
+							'CHECKED_OUT'
+						)
 					) AS borrowed_copies,
 
 					COUNT(*) FILTER (
-						WHERE bc.copy_status::text ILIKE 'reserved'
+						WHERE UPPER(bc.copy_status::text) = 'RESERVED'
 					) AS reserved_copies,
 
 					COUNT(*) FILTER (
-						WHERE bc.copy_status::text ILIKE 'damaged'
+						WHERE UPPER(bc.copy_status::text) = 'DAMAGED'
 					) AS damaged_copies,
 
 					COUNT(*) FILTER (
-						WHERE bc.copy_status::text ILIKE 'lost'
+						WHERE UPPER(bc.copy_status::text) = 'LOST'
 					) AS lost_copies,
 
 					STRING_AGG(
@@ -218,22 +282,31 @@ func GetInventoryReport(
 				COALESCE(p.publisher_name, 'Unknown Publisher') AS publisher_name,
 				b.publication_year,
 				b.language,
+
 				COALESCE(cs.total_copies, 0) AS total_copies,
 				COALESCE(cs.available_copies, 0) AS available_copies,
 				COALESCE(cs.borrowed_copies, 0) AS borrowed_copies,
 				COALESCE(cs.reserved_copies, 0) AS reserved_copies,
 				COALESCE(cs.damaged_copies, 0) AS damaged_copies,
 				COALESCE(cs.lost_copies, 0) AS lost_copies,
+
 				cs.shelf_locations,
 				b.created_at,
 				b.updated_at
 
 			FROM book b
 
-			LEFT JOIN category c ON c.category_id = b.category_id
-			LEFT JOIN publisher p ON p.publisher_id = b.publisher_id
-			LEFT JOIN book_authors ba ON ba.book_id = b.book_id
-			LEFT JOIN copy_summary cs ON cs.book_id = b.book_id
+			LEFT JOIN category c
+				ON c.category_id = b.category_id
+
+			LEFT JOIN publisher p
+				ON p.publisher_id = b.publisher_id
+
+			LEFT JOIN book_authors ba
+				ON ba.book_id = b.book_id
+
+			LEFT JOIN copy_summary cs
+				ON cs.book_id = b.book_id
 
 			WHERE (?::int IS NULL OR b.category_id = ?)
 			  AND (?::int IS NULL OR b.publisher_id = ?)
@@ -243,7 +316,9 @@ func GetInventoryReport(
 					OR COALESCE(b.isbn, '') ILIKE '%' || ? || '%'
 			  )
 
-			ORDER BY b.title ASC, b.book_id ASC
+			ORDER BY
+				b.title ASC,
+				b.book_id ASC
 		`,
 			categoryID, categoryID,
 			publisherID, publisherID,
@@ -255,7 +330,10 @@ func GetInventoryReport(
 		}
 	}
 
-	// Retrieve individual physical book copies.
+	// =====================================================
+	// 5. INDIVIDUAL PHYSICAL BOOK COPY TRANSACTIONS
+	// =====================================================
+
 	if recordType == "book_copies" {
 		err = db.Raw(`
 			SELECT
@@ -284,13 +362,25 @@ func GetInventoryReport(
 
 			FROM book_copy bc
 
-			JOIN book b ON b.book_id = bc.book_id
-			LEFT JOIN category c ON c.category_id = b.category_id
-			LEFT JOIN publisher p ON p.publisher_id = b.publisher_id
-			LEFT JOIN book_author ba ON ba.book_id = b.book_id
-			LEFT JOIN author a ON a.author_id = ba.author_id
+			JOIN book b
+				ON b.book_id = bc.book_id
 
-			WHERE (? = '' OR bc.copy_status::text ILIKE ?)
+			LEFT JOIN category c
+				ON c.category_id = b.category_id
+
+			LEFT JOIN publisher p
+				ON p.publisher_id = b.publisher_id
+
+			LEFT JOIN book_author ba
+				ON ba.book_id = b.book_id
+
+			LEFT JOIN author a
+				ON a.author_id = ba.author_id
+
+			WHERE (
+					? = ''
+					OR UPPER(bc.copy_status::text) = UPPER(?)
+			  )
 			  AND (
 					? = ''
 					OR bc.shelf_location ILIKE '%' || ? || '%'
@@ -311,7 +401,9 @@ func GetInventoryReport(
 				bc.copy_status,
 				bc.created_at
 
-			ORDER BY b.title ASC, bc.copy_id ASC
+			ORDER BY
+				b.title ASC,
+				bc.copy_id ASC
 		`,
 			copyStatus, copyStatus,
 			shelfLocation, shelfLocation,
