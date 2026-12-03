@@ -1,5 +1,7 @@
 // internal/repository/inventory_report_repository.go
 
+// internal/repository/inventory_report_repository.go
+
 package repository
 
 import (
@@ -93,13 +95,15 @@ func GetInventoryReport(
 	// =====================================================
 	// 1. CURRENT INVENTORY SUMMARY
 	// =====================================================
-	// These are current inventory metrics.
+	// These metrics represent the current inventory state.
 	// They are not restricted by fromDate or toDate.
 	//
-	// TitlesRepresented = all book catalog records.
-	// Borrowed          = currently borrowed physical copies.
+	// TitlesRepresented = total book catalog records.
+	// Borrowed          = distinct outstanding copies with
+	//                     BORROWED or OVERDUE loan status.
 	// OnHold            = currently reserved physical copies.
-	// Overdue           = outstanding loans past their due date.
+	// Overdue           = distinct outstanding copies past
+	//                     their due date.
 	//
 	// Category filtering applies to all four metrics.
 
@@ -112,28 +116,16 @@ func GetInventoryReport(
 			) AS titles_represented,
 
 			(
-				SELECT
-					COUNT(DISTINCT bc.copy_id)
-				FROM book_copy bc
-				JOIN book b ON b.book_id = bc.book_id
-				WHERE UPPER(bc.copy_status::text) IN (
-					'BORROWED',
-					'CHECKED_OUT'
-				)
-				  AND (?::int IS NULL OR b.category_id = ?)
-			)
-			+
-			(
-				SELECT
-					COUNT(DISTINCT l.copy_id)
+				SELECT COUNT(DISTINCT l.copy_id)
 				FROM loan l
-				JOIN book_copy bc ON bc.copy_id = l.copy_id
-				JOIN book b ON b.book_id = bc.book_id
+				JOIN book_copy bc
+					ON bc.copy_id = l.copy_id
+				JOIN book b
+					ON b.book_id = bc.book_id
 				WHERE l.return_date IS NULL
-				  AND l.due_date < CURRENT_DATE
-				  AND UPPER(bc.copy_status::text) NOT IN (
+				  AND UPPER(l.status::text) IN (
 					'BORROWED',
-					'CHECKED_OUT'
+					'OVERDUE'
 				  )
 				  AND (?::int IS NULL OR b.category_id = ?)
 			) AS borrowed,
@@ -141,7 +133,8 @@ func GetInventoryReport(
 			(
 				SELECT COUNT(*)
 				FROM book_copy bc
-				JOIN book b ON b.book_id = bc.book_id
+				JOIN book b
+					ON b.book_id = bc.book_id
 				WHERE UPPER(bc.copy_status::text) = 'RESERVED'
 				  AND (?::int IS NULL OR b.category_id = ?)
 			) AS on_hold,
@@ -149,14 +142,15 @@ func GetInventoryReport(
 			(
 				SELECT COUNT(DISTINCT l.copy_id)
 				FROM loan l
-				JOIN book_copy bc ON bc.copy_id = l.copy_id
-				JOIN book b ON b.book_id = bc.book_id
+				JOIN book_copy bc
+					ON bc.copy_id = l.copy_id
+				JOIN book b
+					ON b.book_id = bc.book_id
 				WHERE l.return_date IS NULL
 				  AND l.due_date < CURRENT_DATE
 				  AND (?::int IS NULL OR b.category_id = ?)
 			) AS overdue
 	`,
-		categoryID, categoryID,
 		categoryID, categoryID,
 		categoryID, categoryID,
 		categoryID, categoryID,
@@ -181,9 +175,12 @@ func GetInventoryReport(
 	err = db.Raw(`
 		SELECT COUNT(*)
 		FROM loan l
-		JOIN book_copy bc ON bc.copy_id = l.copy_id
-		JOIN book b ON b.book_id = bc.book_id
-		JOIN "user" u ON u.user_id = l.user_id
+		JOIN book_copy bc
+			ON bc.copy_id = l.copy_id
+		JOIN book b
+			ON b.book_id = bc.book_id
+		JOIN "user" u
+			ON u.user_id = l.user_id
 		WHERE l.status::text = 'RETURNED'
 		  AND l.return_date >= ?::date
 		  AND l.return_date < (?::date + INTERVAL '1 day')
