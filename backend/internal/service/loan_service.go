@@ -5,6 +5,7 @@ package service
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -343,9 +344,14 @@ func ReturnBook(
 	condition = strings.ToUpper(strings.TrimSpace(condition))
 	returnNotes = strings.TrimSpace(returnNotes)
 
-	if loanID <= 0 ||
+	if db == nil ||
+		loanID <= 0 ||
 		staffID <= 0 ||
-		(condition != "GOOD" && condition != "DAMAGED") ||
+		(condition != "GOOD" &&
+			condition != "DAMAGED" &&
+			condition != "LOST") ||
+		math.IsNaN(fineAmount) ||
+		math.IsInf(fineAmount, 0) ||
 		fineAmount < 0 {
 		return nil, ErrInvalidReturnRequest
 	}
@@ -385,7 +391,7 @@ func ReturnBook(
 			JOIN "user" u ON u.user_id = l.user_id
 			LEFT JOIN user_profile up ON up.user_id = u.user_id
 			WHERE l.loan_id = ?
-			  AND l.status IN ('BORROWED', 'OVERDUE')
+			  AND l.status::text IN ('BORROWED', 'OVERDUE')
 			  AND l.return_date IS NULL
 			FOR UPDATE OF l, c
 		`, loanID).Scan(&loan).Error
@@ -398,69 +404,136 @@ func ReturnBook(
 			return ErrLoanNotFound
 		}
 
+		// Calculate overdue days using the database date.
 		var overdueDays int
+
 		if err := tx.Raw(`
 			SELECT GREATEST(CURRENT_DATE - ?::date, 0)
 		`, loan.DueDate.Format("2006-01-02")).Scan(&overdueDays).Error; err != nil {
 			return err
 		}
 
-		copyStatus := "AVAILABLE"
-		if condition == "DAMAGED" {
+		// Determine the resulting loan and physical copy statuses.
+		var (
+			loanStatus string
+			copyStatus string
+		)
+
+		switch condition {
+		case "GOOD":
+			loanStatus = "RETURNED"
+			copyStatus = "AVAILABLE"
+
+		case "DAMAGED":
+			loanStatus = "RETURNED"
 			copyStatus = "DAMAGED"
+
+		case "LOST":
+			loanStatus = "LOST"
+			copyStatus = "LOST"
 		}
 
-		if returnNotes == "" {
-			if err := tx.Exec(`
-				UPDATE loan
-				SET status = 'RETURNED',
-				    return_date = CURRENT_DATE,
-				    return_notes = NULL
-				WHERE loan_id = ?
-				  AND return_date IS NULL
-			`, loan.LoanID).Error; err != nil {
-				return err
-			}
-		} else {
-			if err := tx.Exec(`
-				UPDATE loan
-				SET status = 'RETURNED',
-				    return_date = CURRENT_DATE,
-				    return_notes = ?
-				WHERE loan_id = ?
-				  AND return_date IS NULL
-			`, returnNotes, loan.LoanID).Error; err != nil {
-				return err
-			}
+		// A lost book was not physically returned.
+		// Its return_date must remain NULL.
+		if err := tx.Exec(`
+			UPDATE loan
+			SET status = ?,
+			    return_date = CASE
+			        WHEN ? = 'LOST' THEN NULL
+			        ELSE CURRENT_DATE
+			    END,
+			    return_notes = ?
+			WHERE loan_id = ?
+			  AND return_date IS NULL
+			  AND status::text IN ('BORROWED', 'OVERDUE')
+		`,
+			loanStatus,
+			loanStatus,
+			nullableString(returnNotes),
+			loan.LoanID,
+		).Error; err != nil {
+			return fmt.Errorf("update loan status: %w", err)
 		}
 
+		// Verify that exactly one loan was updated.
+		// This protects against unexpected state changes.
+		var updatedLoan struct {
+			LoanID int64 `gorm:"column:loan_id"`
+		}
+
+		if err := tx.Raw(`
+			SELECT loan_id
+			FROM loan
+			WHERE loan_id = ?
+			  AND status::text = ?
+		`, loan.LoanID, loanStatus).Scan(&updatedLoan).Error; err != nil {
+			return err
+		}
+
+		if updatedLoan.LoanID == 0 {
+			return errors.New("loan status update was not applied")
+		}
+
+		// Update the physical copy status.
 		if err := tx.Exec(`
 			UPDATE book_copy
 			SET copy_status = ?
 			WHERE copy_id = ?
 		`, copyStatus, loan.CopyID).Error; err != nil {
-			return err
+			return fmt.Errorf("update book copy status: %w", err)
 		}
 
-		// Use the amount and reason supplied to ReturnBook.
-		// A zero amount means no fine record is created.
+		// Create a pending fine when an amount is supplied.
 		if fineAmount > 0 {
 			fineReason := returnNotes
+
 			if fineReason == "" {
-				fineReason = "Fine assessed during book return"
+				switch condition {
+				case "LOST":
+					fineReason = fmt.Sprintf(
+						"Book replacement fee for lost copy #%d",
+						loan.CopyID,
+					)
+
+				case "DAMAGED":
+					fineReason = "Fine assessed for damaged book"
+
+				default:
+					fineReason = "Fine assessed during book return"
+				}
 			}
 
 			if err := tx.Exec(`
-        INSERT INTO fine (loan_id, amount, reason, status)
-        VALUES (?, ?::numeric, ?, 'PENDING')
-    `, loan.LoanID, fineAmount, fineReason).Error; err != nil {
+				INSERT INTO fine (
+					loan_id,
+					amount,
+					reason,
+					status
+				)
+				VALUES (?, ?::numeric, ?, 'PENDING')
+			`,
+				loan.LoanID,
+				math.Round(fineAmount*100)/100, // Round to 2 decimal places
+				fineReason,
+			).Error; err != nil {
 				return fmt.Errorf("create fine: %w", err)
 			}
 		}
 
-		var returnDate time.Time
-		if err := tx.Raw(`SELECT CURRENT_DATE`).Scan(&returnDate).Error; err != nil {
+		// Get the database's current date.
+		var actionDate time.Time
+
+		if err := tx.Raw(`
+			SELECT CURRENT_DATE
+		`).Scan(&actionDate).Error; err != nil {
 			return err
+		}
+
+		// Write the circulation audit record.
+		action := "Returned"
+
+		if condition == "LOST" {
+			action = "Marked as lost"
 		}
 
 		if err := writeCirculationAudit(
@@ -468,7 +541,8 @@ func ReturnBook(
 			staffID,
 			"UPDATE",
 			fmt.Sprintf(
-				"Returned copy ID %d (barcode %s) for user ID %d; loan ID %d; condition %s; overdue days %d; fine PHP %.2f",
+				"%s copy ID %d (barcode %s) for user ID %d; loan ID %d; condition %s; overdue days %d; fine PHP %.2f",
+				action,
 				loan.CopyID,
 				loan.Barcode,
 				loan.UserID,
@@ -480,7 +554,7 @@ func ReturnBook(
 			ip,
 			userAgent,
 		); err != nil {
-			return err
+			return fmt.Errorf("write circulation audit: %w", err)
 		}
 
 		result = ReturnResult{
@@ -489,11 +563,16 @@ func ReturnBook(
 			UserID:      loan.UserID,
 			Borrower:    loan.Borrower,
 			Barcode:     loan.Barcode,
-			ReturnDate:  returnDate,
+			ReturnDate:  actionDate,
 			OverdueDays: overdueDays,
 			FineAmount:  fineAmount,
 			CopyStatus:  copyStatus,
-			Message:     "Book returned successfully",
+			Message: func() string {
+				if condition == "LOST" {
+					return "Book marked as lost successfully"
+				}
+				return "Book returned successfully"
+			}(),
 		}
 
 		return nil
@@ -875,4 +954,12 @@ func enforceBorrowingLimit(
 	}
 
 	return nil
+}
+
+func nullableString(value string) interface{} {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+
+	return value
 }
