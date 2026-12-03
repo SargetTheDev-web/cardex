@@ -130,7 +130,7 @@ func GetRecentTransactions(
 				CONCAT('User #', l.user_id)
 			) AS borrower,
 			CASE
-				WHEN l.status::text = 'BORROWED'
+				WHEN l.status::text = 'OVERDUE'
 				     AND l.due_date < CURRENT_DATE
 					THEN 'OVERDUE'
 				ELSE l.status::text
