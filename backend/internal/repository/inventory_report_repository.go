@@ -104,42 +104,59 @@ func GetInventoryReport(
 	// Category filtering applies to all four metrics.
 
 	err := db.Raw(`
-	SELECT
-		(
-			SELECT COUNT(*)
-			FROM book b
-			WHERE (?::int IS NULL OR b.category_id = ?)
-		) AS titles_represented,
+		SELECT
+			(
+				SELECT COUNT(*)
+				FROM book b
+				WHERE (?::int IS NULL OR b.category_id = ?)
+			) AS titles_represented,
 
-		(
-			SELECT COUNT(*)
-			FROM book_copy bc
-			JOIN book b ON b.book_id = bc.book_id
-			WHERE UPPER(bc.copy_status::text) IN (
-				'BORROWED',
-				'CHECKED_OUT'
+			(
+				SELECT
+					COUNT(DISTINCT bc.copy_id)
+				FROM book_copy bc
+				JOIN book b ON b.book_id = bc.book_id
+				WHERE UPPER(bc.copy_status::text) IN (
+					'BORROWED',
+					'CHECKED_OUT'
+				)
+				  AND (?::int IS NULL OR b.category_id = ?)
 			)
-			  AND (?::int IS NULL OR b.category_id = ?)
-		) AS borrowed,
+			+
+			(
+				SELECT
+					COUNT(DISTINCT l.copy_id)
+				FROM loan l
+				JOIN book_copy bc ON bc.copy_id = l.copy_id
+				JOIN book b ON b.book_id = bc.book_id
+				WHERE l.return_date IS NULL
+				  AND l.due_date < CURRENT_DATE
+				  AND UPPER(bc.copy_status::text) NOT IN (
+					'BORROWED',
+					'CHECKED_OUT'
+				  )
+				  AND (?::int IS NULL OR b.category_id = ?)
+			) AS borrowed,
 
-		(
-			SELECT COUNT(*)
-			FROM book_copy bc
-			JOIN book b ON b.book_id = bc.book_id
-			WHERE UPPER(bc.copy_status::text) = 'RESERVED'
-			  AND (?::int IS NULL OR b.category_id = ?)
-		) AS on_hold,
+			(
+				SELECT COUNT(*)
+				FROM book_copy bc
+				JOIN book b ON b.book_id = bc.book_id
+				WHERE UPPER(bc.copy_status::text) = 'RESERVED'
+				  AND (?::int IS NULL OR b.category_id = ?)
+			) AS on_hold,
 
-		(
-			SELECT COUNT(*)
-			FROM loan l
-			JOIN book_copy bc ON bc.copy_id = l.copy_id
-			JOIN book b ON b.book_id = bc.book_id
-			WHERE l.return_date IS NULL
-			  AND l.due_date < CURRENT_DATE
-			  AND (?::int IS NULL OR b.category_id = ?)
-		) AS overdue
-`,
+			(
+				SELECT COUNT(DISTINCT l.copy_id)
+				FROM loan l
+				JOIN book_copy bc ON bc.copy_id = l.copy_id
+				JOIN book b ON b.book_id = bc.book_id
+				WHERE l.return_date IS NULL
+				  AND l.due_date < CURRENT_DATE
+				  AND (?::int IS NULL OR b.category_id = ?)
+			) AS overdue
+	`,
+		categoryID, categoryID,
 		categoryID, categoryID,
 		categoryID, categoryID,
 		categoryID, categoryID,
