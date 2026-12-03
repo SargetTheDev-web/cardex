@@ -1,5 +1,7 @@
 // internal/handler/loan_handler.go
 
+// internal/handler/loan_handler.go
+
 package handler
 
 import (
@@ -7,12 +9,17 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"backend/internal/service"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
+
+// =====================================================
+// BORROW BOOK
+// =====================================================
 
 type borrowBookRequest struct {
 	UserID  int    `json:"user_id" binding:"required,gt=0"`
@@ -30,25 +37,29 @@ func BorrowBookHandler(db *gorm.DB) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"status":  http.StatusBadRequest,
 				"error":   "invalid_request",
-				"message": "A valid user_id and barcode are required",
+				"message": "A valid user_id, barcode, book_id, and due_date are required.",
 			})
 			return
 		}
 
-		staffIDValue, exists := c.Get("user_id")
-		if !exists {
+		req.Barcode = strings.TrimSpace(req.Barcode)
+		req.DueDate = strings.TrimSpace(req.DueDate)
+		req.Notes = strings.TrimSpace(req.Notes)
+
+		if req.Barcode == "" || req.DueDate == "" {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  http.StatusBadRequest,
+				"error":   "invalid_request",
+				"message": "Barcode and due_date are required.",
+			})
+			return
+		}
+
+		staffID := c.GetInt("user_id")
+		if staffID <= 0 {
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"status": http.StatusUnauthorized,
 				"error":  "unauthorized",
-			})
-			return
-		}
-
-		staffID, ok := staffIDValue.(int)
-		if !ok || staffID <= 0 {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"status": http.StatusUnauthorized,
-				"error":  "invalid_user_identity",
 			})
 			return
 		}
@@ -62,11 +73,12 @@ func BorrowBookHandler(db *gorm.DB) gin.HandlerFunc {
 			req.Notes,
 			staffID,
 			c.ClientIP(),
-			c.GetHeader("User-Agent"),
+			c.Request.UserAgent(),
 		)
 
 		if err != nil {
 			log.Printf("BorrowBook failed: %v", err)
+
 			switch {
 			case errors.Is(err, service.ErrInvalidBorrowRequest):
 				c.JSON(http.StatusBadRequest, gin.H{
@@ -74,40 +86,47 @@ func BorrowBookHandler(db *gorm.DB) gin.HandlerFunc {
 					"error":   "invalid_request",
 					"message": err.Error(),
 				})
+
 			case errors.Is(err, service.ErrBorrowerNotEligible):
 				c.JSON(http.StatusForbidden, gin.H{
 					"status":  http.StatusForbidden,
 					"error":   "borrower_not_eligible",
-					"message": "The borrower account is not eligible to borrow",
+					"message": "The borrower account is not eligible to borrow.",
 				})
+
 			case errors.Is(err, service.ErrCopyUnavailable):
 				c.JSON(http.StatusConflict, gin.H{
 					"status":  http.StatusConflict,
 					"error":   "copy_unavailable",
-					"message": "The copy does not exist or is not available",
+					"message": "The copy does not exist or is not available.",
 				})
+
 			case errors.Is(err, service.ErrInvalidLoanPolicy):
 				c.JSON(http.StatusInternalServerError, gin.H{
 					"status":  http.StatusInternalServerError,
 					"error":   "invalid_loan_policy",
-					"message": "The borrowing policy is missing or invalid",
+					"message": "The borrowing policy is missing or invalid.",
 				})
+
 			case errors.Is(err, service.ErrActiveOverdueLoan):
 				c.JSON(http.StatusConflict, gin.H{
-					"status":  "error",
+					"status":  http.StatusConflict,
+					"error":   "active_overdue_loan",
 					"message": err.Error(),
 				})
+
 			case errors.Is(err, service.ErrBorrowingLimitReached):
 				c.JSON(http.StatusConflict, gin.H{
-					"status":  409,
+					"status":  http.StatusConflict,
+					"error":   "borrowing_limit_reached",
 					"message": err.Error(),
 				})
-			default:
 
+			default:
 				c.JSON(http.StatusInternalServerError, gin.H{
 					"status":  http.StatusInternalServerError,
 					"error":   "borrow_failed",
-					"message": "Unable to process the borrowing transaction",
+					"message": "Unable to process the borrowing transaction.",
 				})
 			}
 			return
@@ -121,10 +140,14 @@ func BorrowBookHandler(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
+// =====================================================
+// RETURN BOOK
+// =====================================================
+
 type returnBookRequest struct {
 	LoanID    int64   `json:"loan_id" binding:"required,gt=0"`
 	Amount    float64 `json:"amount" binding:"gte=0"`
-	Condition string  `json:"condition" binding:"required,oneof=GOOD DAMAGED"`
+	Condition string  `json:"condition" binding:"required"`
 	Notes     string  `json:"notes"`
 }
 
@@ -136,25 +159,33 @@ func ReturnBookHandler(db *gorm.DB) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"status":  http.StatusBadRequest,
 				"error":   "invalid_request",
-				"message": "A barcode and condition (GOOD or DAMAGED) are required",
+				"message": "A valid loan_id, amount, and condition are required.",
 			})
 			return
 		}
 
-		staffIDValue, exists := c.Get("user_id")
-		if !exists {
+		// Normalize user input before validation.
+		req.Condition = strings.ToUpper(strings.TrimSpace(req.Condition))
+		req.Notes = strings.TrimSpace(req.Notes)
+
+		if req.LoanID <= 0 ||
+			req.Amount < 0 ||
+			req.Condition != "GOOD" &&
+				req.Condition != "DAMAGED" &&
+				req.Condition != "LOST" {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"status":  http.StatusBadRequest,
+				"error":   "invalid_return_request",
+				"message": "A valid loan_id and condition (GOOD, DAMAGED, or LOST) are required.",
+			})
+			return
+		}
+
+		staffID := c.GetInt("user_id")
+		if staffID <= 0 {
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"status": http.StatusUnauthorized,
 				"error":  "unauthorized",
-			})
-			return
-		}
-
-		staffID, ok := staffIDValue.(int)
-		if !ok || staffID <= 0 {
-			c.JSON(http.StatusUnauthorized, gin.H{
-				"status": http.StatusUnauthorized,
-				"error":  "invalid_user_identity",
 			})
 			return
 		}
@@ -171,30 +202,41 @@ func ReturnBookHandler(db *gorm.DB) gin.HandlerFunc {
 		)
 
 		if err != nil {
+			log.Printf(
+				"[BOOK RETURN] staff_id=%d loan_id=%d condition=%s error=%v",
+				staffID,
+				req.LoanID,
+				req.Condition,
+				err,
+			)
+
 			switch {
 			case errors.Is(err, service.ErrInvalidReturnRequest):
 				c.JSON(http.StatusBadRequest, gin.H{
 					"status":  http.StatusBadRequest,
 					"error":   "invalid_request",
-					"message": "A valid barcode and condition are required",
+					"message": "A valid loan ID, non-negative fine amount, and condition are required.",
 				})
+
 			case errors.Is(err, service.ErrLoanNotFound):
 				c.JSON(http.StatusConflict, gin.H{
 					"status":  http.StatusConflict,
 					"error":   "active_loan_not_found",
-					"message": "No active loan was found for this copy",
+					"message": "No active loan was found for this loan ID.",
 				})
+
 			case errors.Is(err, service.ErrInvalidFinePolicy):
 				c.JSON(http.StatusInternalServerError, gin.H{
 					"status":  http.StatusInternalServerError,
 					"error":   "invalid_fine_policy",
-					"message": "The fine policy is missing or invalid",
+					"message": "The fine policy is missing or invalid.",
 				})
+
 			default:
 				c.JSON(http.StatusInternalServerError, gin.H{
 					"status":  http.StatusInternalServerError,
 					"error":   "return_failed",
-					"message": "Unable to process the return transaction",
+					"message": "Unable to process the book return transaction.",
 				})
 			}
 			return
@@ -208,6 +250,10 @@ func ReturnBookHandler(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
+// =====================================================
+// RECENT TRANSACTIONS
+// =====================================================
+
 func GetRecentTransactionsHandler(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		transactions, err := service.GetRecentTransactions(db)
@@ -215,7 +261,7 @@ func GetRecentTransactionsHandler(db *gorm.DB) gin.HandlerFunc {
 			c.JSON(http.StatusInternalServerError, gin.H{
 				"status":  http.StatusInternalServerError,
 				"error":   "transactions_fetch_failed",
-				"message": "Unable to retrieve recent transactions",
+				"message": "Unable to retrieve recent transactions.",
 			})
 			return
 		}
@@ -227,9 +273,14 @@ func GetRecentTransactionsHandler(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
+// =====================================================
+// MY LOANS
+// =====================================================
+
 func GetMyLoansHandler(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		userID := c.GetInt("user_id")
+
 		if userID <= 0 {
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"status":  http.StatusUnauthorized,
@@ -258,9 +309,14 @@ func GetMyLoansHandler(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
+// =====================================================
+// BORROWER LOAN RENEWAL
+// =====================================================
+
 func RenewMyLoanHandler(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		userID := c.GetInt("user_id")
+
 		if userID <= 0 {
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"status":  http.StatusUnauthorized,
@@ -309,9 +365,14 @@ func RenewMyLoanHandler(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
+// =====================================================
+// STAFF LOAN RENEWAL
+// =====================================================
+
 func RenewLoanHandler(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		staffID := c.GetInt("user_id")
+
 		if staffID <= 0 {
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"status":  http.StatusUnauthorized,
@@ -359,6 +420,10 @@ func RenewLoanHandler(db *gorm.DB) gin.HandlerFunc {
 		})
 	}
 }
+
+// =====================================================
+// LOAN RENEWAL ERROR HANDLING
+// =====================================================
 
 func handleLoanRenewalError(c *gin.Context, err error) {
 	switch {
