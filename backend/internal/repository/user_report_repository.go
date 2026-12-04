@@ -15,19 +15,24 @@ type UserReportRow struct {
 	Username     string `json:"username"`
 	EmailAddress string `json:"email_address"`
 
+	// Account information
+	CreatedAt      time.Time `json:"created_at"`
+	ExpirationDate time.Time `json:"expiration_date"`
+
+	// Account status
 	StatusID          int    `json:"status_id"`
 	StatusCode        string `json:"status_code"`
 	StatusName        string `json:"status_name"`
 	StatusDescription string `json:"status_description"`
 	IsAllowedLogin    bool   `json:"is_allowed_login"`
 
+	// Assigned role
 	RoleID          int    `json:"role_id"`
 	RoleCode        string `json:"role_code"`
 	RoleName        string `json:"role_name"`
 	RoleDescription string `json:"role_description"`
 
-	ExpirationDate time.Time `json:"expiration_date"`
-
+	// User profile
 	ProfileID       *int       `json:"profile_id"`
 	InstitutionalID *string    `json:"institutional_id"`
 	LastName        *string    `json:"last_name"`
@@ -39,6 +44,7 @@ type UserReportRow struct {
 	BirthDate       *time.Time `json:"birth_date"`
 	ProfileImageURL *string    `json:"profile_image_url"`
 
+	// Profile change request
 	ChangeRequestStatus *string `json:"change_request_status"`
 	HasPendingChanges   bool    `json:"has_pending_changes"`
 
@@ -77,8 +83,11 @@ func GetUserReport(
 			COALESCE(pcr.username, u.username) AS username,
 			COALESCE(pcr.email_address, u.email_address) AS email_address,
 
+			-- Account timestamps
+			u.created_at,
 			u.expiration_date,
 
+			-- Profile information
 			up.profile_id,
 
 			COALESCE(pcr.institutional_id, up.institutional_id) AS institutional_id,
@@ -97,12 +106,14 @@ func GetUserReport(
 			r.role_name,
 			r.description AS role_description,
 
+			-- Account status
 			s.status_id,
 			s.status_code,
 			s.status_name,
 			s.is_allowed_login,
 			s.description AS status_description,
 
+			-- Pending profile changes
 			pcr.status AS change_request_status,
 			(pcr.change_request_id IS NOT NULL) AS has_pending_changes,
 
