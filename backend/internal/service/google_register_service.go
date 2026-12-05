@@ -1,3 +1,5 @@
+// internal/service/google_register_service.go
+
 package service
 
 import (
@@ -140,6 +142,23 @@ func CompleteGoogleRegistration(
 		return errors.New(
 			"Google must provide a verified email and valid subject",
 		)
+	}
+
+	// --------------------------------------------------
+	// Determine CMDI automatic approval eligibility
+	// --------------------------------------------------
+
+	const cmdiEmailDomain = "@cmdi.edu.ph"
+
+	isCMDIEmail := strings.HasSuffix(
+		emailAddress,
+		cmdiEmailDomain,
+	)
+
+	profileStatus := "PENDING"
+
+	if isCMDIEmail {
+		profileStatus = "APPROVED"
 	}
 
 	// --------------------------------------------------
@@ -293,7 +312,7 @@ func CompleteGoogleRegistration(
 		}
 
 		// ----------------------------------------------
-		// Create pending profile change request
+		// Create profile change request
 		// ----------------------------------------------
 
 		profileChange := model.ProfileChangeRequest{
@@ -307,18 +326,168 @@ func CompleteGoogleRegistration(
 			MobileNumber:    mobile,
 			ProfileImageURL: profileImage,
 			PINHash:         &hashedPIN,
-			Status:          "PENDING",
+			Status:          profileStatus,
 		}
 
 		if requestedRoleID == RoleStudent {
 			profileChange.Course = &input.Course
 		}
 
-		if err := repository.CreateProfileChangeRequest(
-			tx,
-			&profileChange,
-		); err != nil {
-			return errors.New("failed to create pending profile")
+		if isCMDIEmail {
+
+			// ------------------------------------------
+			// CMDI: Create approved request directly.
+			// Do not notify administrators of a pending
+			// request because it is already approved.
+			// ------------------------------------------
+
+			if err := tx.Create(&profileChange).Error; err != nil {
+				return errors.New("failed to create approved profile request")
+			}
+
+		} else {
+
+			// ------------------------------------------
+			// External Google accounts:
+			// Preserve existing pending workflow.
+			// ------------------------------------------
+
+			if err := repository.CreateProfileChangeRequest(
+				tx,
+				&profileChange,
+			); err != nil {
+				return errors.New("failed to create pending profile")
+			}
+		}
+
+		// ----------------------------------------------
+		// Automatically apply CMDI profile approval
+		// ----------------------------------------------
+
+		if isCMDIEmail {
+
+			// ------------------------------------------
+			// Create actual user_profile record
+			// ------------------------------------------
+
+			userProfile := model.UserProfile{
+				UserID:          user.UserID,
+				InstitutionalID: input.InstitutionalID,
+				LastName:        input.LastName,
+				FirstName:       input.FirstName,
+				MiddleName:      middleName,
+				SuffixExtension: suffix,
+				MobileNumber:    mobile,
+				ProfileImageURL: profileImage,
+			}
+
+			if requestedRoleID == RoleStudent {
+				course := input.Course
+				userProfile.Course = &course
+			}
+
+			if err := repository.CreateUserProfile(
+				tx,
+				&userProfile,
+			); err != nil {
+				return fmt.Errorf(
+					"failed to create approved user profile: %w",
+					err,
+				)
+			}
+
+			// ------------------------------------------
+			// Assign requested role and save PIN
+			// ------------------------------------------
+
+			if err := repository.UpdateUserAccount(
+				tx,
+				user.UserID,
+				map[string]interface{}{
+					"role_id":  requestedRoleID,
+					"pin_hash": hashedPIN,
+				},
+			); err != nil {
+				return fmt.Errorf(
+					"failed to activate CMDI account: %w",
+					err,
+				)
+			}
+
+			// ------------------------------------------
+			// Mark request as approved
+			// ------------------------------------------
+
+			now := time.Now()
+
+			result := tx.
+				Model(&model.ProfileChangeRequest{}).
+				Where(
+					"change_request_id = ? AND status = ?",
+					profileChange.ChangeRequestID,
+					"PENDING",
+				).
+				Updates(map[string]interface{}{
+					"status":      "APPROVED",
+					"reviewed_by": nil,
+					"reviewed_at": now,
+				})
+
+			if result.Error != nil {
+				return fmt.Errorf(
+					"failed to approve CMDI profile request: %w",
+					result.Error,
+				)
+			}
+
+			if result.RowsAffected != 1 {
+				return errors.New(
+					"CMDI profile request could not be approved",
+				)
+			}
+
+			// ------------------------------------------
+			// Notify user of automatic approval
+			// ------------------------------------------
+
+			referenceType := "PROFILE_CHANGE"
+			referenceID := profileChange.ChangeRequestID
+
+			notification := model.Notification{
+				UserID:        user.UserID,
+				Type:          "PROFILE_CHANGE",
+				Channel:       repository.NotificationChannelInApp,
+				Subject:       "Profile Automatically Approved",
+				Message:       "Your CMDI Google registration and profile have been automatically approved. You can now access your assigned CARDex account.",
+				IsRead:        false,
+				ReferenceType: &referenceType,
+				ReferenceID:   &referenceID,
+			}
+
+			if err := tx.Create(&notification).Error; err != nil {
+				return fmt.Errorf(
+					"failed to create CMDI approval notification: %w",
+					err,
+				)
+			}
+
+			// ------------------------------------------
+			// Automatic approval audit log
+			// ------------------------------------------
+
+			if err := repository.InsertAuditLog(
+				tx,
+				&user.UserID,
+				8,
+				2,
+				"CMDI Google registration automatically approved; user profile created and requested role assigned",
+				input.IP,
+				input.UserAgent,
+			); err != nil {
+				return errors.New(
+					"failed to audit CMDI automatic approval",
+				)
+			}
 		}
 
 		// ----------------------------------------------
@@ -345,6 +514,14 @@ func CompleteGoogleRegistration(
 		// Prepare email details
 		// ----------------------------------------------
 
+		emailStatus := "Pending Approval"
+		emailMessage := "Your Google registration has been received. Your profile is pending administrator approval."
+
+		if isCMDIEmail {
+			emailStatus = "Approved"
+			emailMessage = "Your Google registration has been received. Your CMDI profile has been automatically approved. You may now access your assigned CARDex account."
+		}
+
 		details, err := json.Marshal(
 			[]model.EmailOutboxDetail{
 				{
@@ -357,7 +534,7 @@ func CompleteGoogleRegistration(
 				},
 				{
 					Label: "Status",
-					Value: "Pending Approval",
+					Value: emailStatus,
 				},
 			},
 		)
@@ -378,7 +555,7 @@ func CompleteGoogleRegistration(
 			RecipientName:  recipientName,
 			Subject:        "CARDex Registration Received",
 			Heading:        "Registration Received",
-			Message:        "Your Google registration has been received. Your profile is pending administrator approval.",
+			Message:        emailMessage,
 			Details:        details,
 			Status:         "PENDING",
 		}
@@ -394,15 +571,21 @@ func CompleteGoogleRegistration(
 		}
 
 		// ----------------------------------------------
-		// Audit log
+		// Registration audit log
 		// ----------------------------------------------
+
+		auditDescription := "Google registration completed; profile pending approval"
+
+		if isCMDIEmail {
+			auditDescription = "Google registration completed; CMDI profile automatically approved"
+		}
 
 		if err := repository.InsertAuditLog(
 			tx,
 			&user.UserID,
 			2,
 			2,
-			"Google registration completed; profile pending approval",
+			auditDescription,
 			input.IP,
 			input.UserAgent,
 		); err != nil {
